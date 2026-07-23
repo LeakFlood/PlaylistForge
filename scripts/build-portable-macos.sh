@@ -145,6 +145,7 @@ cp "$ffmpeg" "$out_dir/ffmpeg"
 cp "$ffprobe" "$out_dir/ffprobe"
 cp "$REPO_ROOT/portable/README.txt" "$out_dir/README.txt"
 cp -r "$REPO_ROOT/portable/licenses/." "$out_dir/licenses/"
+cp "$REPO_ROOT/LICENSE" "$out_dir/licenses/PROJECT-LICENSE"
 
 chmod +x \
   "$out_dir/auto_download_ytb_playlist" \

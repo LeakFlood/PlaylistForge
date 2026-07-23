@@ -1,7 +1,7 @@
-auto_download_ytb_playlist (this project)
------------------------------------------
-No formal LICENSE file was present in the source repository at packaging
-time. The application source is provided by the project author.
+PlaylistForge
+-------------
+Copyright (c) 2026 LeakFlood
 
-Do not invent or assume a specific open-source license for this binary
-beyond what the author publishes separately.
+This project is licensed under the MIT License. The complete license text is
+included in the repository root LICENSE file and is copied into portable
+packages as licenses/PROJECT-LICENSE by the packaging scripts.

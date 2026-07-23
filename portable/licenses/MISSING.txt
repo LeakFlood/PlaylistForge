@@ -2,9 +2,8 @@ Missing or incomplete license materials
 ---------------------------------------
 Checked at packaging-template time:
 
-- PROJECT: no formal LICENSE in the repository (see PROJECT.txt).
-- yt-dlp: Unlicense summarized in yt-dlp.txt (full upstream LICENSE not
-  vendored here to avoid stale copies; fetch from upstream if required).
+- PROJECT: covered by the MIT License; packaging must include PROJECT-LICENSE.
+- yt-dlp: complete upstream Unlicense text included in yt-dlp.txt.
 - FFmpeg: full LICENSE should be added as FFMPEG-LICENSE by
   scripts/build-portable.ps1 when available beside the source binaries.
 

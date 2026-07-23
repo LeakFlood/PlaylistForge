@@ -2,7 +2,9 @@
 name = "auto_download_ytb_playlist"
 version = "0.1.0"
 edition = "2021"
-description = "Télécharge des vidéos ou playlists YouTube en MP3 ou MP4 avec yt-dlp et FFmpeg"
+description = "Download YouTube videos and playlists as MP3 or MP4 with yt-dlp and FFmpeg"
 readme = "README.md"
+license = "MIT"
+repository = "https://github.com/LeakFlood/PlaylistForge"
 
 [dependencies]

@@ -156,6 +156,7 @@ Copy-Item -LiteralPath $ffmpeg -Destination (Join-Path $portableDir "ffmpeg.exe"
 Copy-Item -LiteralPath $ffprobe -Destination (Join-Path $portableDir "ffprobe.exe") -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "portable\README.txt") -Destination (Join-Path $portableDir "README.txt") -Force
 Copy-Item -Path (Join-Path $RepoRoot "portable\licenses\*") -Destination (Join-Path $portableDir "licenses") -Force
+Copy-Item -LiteralPath (Join-Path $RepoRoot "LICENSE") -Destination (Join-Path $portableDir "licenses\PROJECT-LICENSE") -Force
 
 $ffmpegLicense = Resolve-FfmpegSiblingLicense -FfmpegExe $ffmpeg
 $ffmpegLicenseStatus = "MISSING - FFmpeg LICENSE not found beside the source binary"
