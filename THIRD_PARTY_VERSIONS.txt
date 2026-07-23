@@ -1,0 +1,18 @@
+THIRD_PARTY_VERSIONS
+====================
+
+Ce fichier source ne décrit aucun package binaire précis. Chaque script de packaging génère un fichier homonyme dans l’archive avec la plateforme, l’architecture, les versions, la configuration FFmpeg, la provenance, les SHA-256 et l’état de la licence.
+
+Références épinglées dans le workflow de release :
+- yt-dlp 2026.07.04 ;
+- BtbN FFmpeg autobuild-2026-07-11-13-13 pour Windows/Linux.
+
+Build FFmpeg local audité le 2026-07-23 :
+- version : 7.1 essentials_build-www.gyan.dev ;
+- provenance : gyan.dev, installé via Chocolatey ;
+- architecture : Windows x86_64 ;
+- SHA-256 de ffmpeg.exe : 2CE797A0F88D7F067180338FB227F7B1928EA727BD9A4D7A1D022F7C52AF71A3 ;
+- licence/configuration : GPL v3, build statique, avec notamment libmp3lame, x264 et x265 ;
+- configuration complète : `--enable-gpl --enable-version3 --enable-static --disable-w32threads --disable-autodetect --enable-fontconfig --enable-iconv --enable-gnutls --enable-libxml2 --enable-gmp --enable-bzlib --enable-lzma --enable-zlib --enable-libsrt --enable-libssh --enable-libzmq --enable-avisynth --enable-sdl2 --enable-libwebp --enable-libx264 --enable-libx265 --enable-libxvid --enable-libaom --enable-libopenjpeg --enable-libvpx --enable-mediafoundation --enable-libass --enable-libfreetype --enable-libfribidi --enable-libharfbuzz --enable-libvidstab --enable-libvmaf --enable-libzimg --enable-amf --enable-cuda-llvm --enable-cuvid --enable-dxva2 --enable-d3d11va --enable-d3d12va --enable-ffnvcodec --enable-libvpl --enable-nvdec --enable-nvenc --enable-vaapi --enable-libgme --enable-libopenmpt --enable-libopencore-amrwb --enable-libmp3lame --enable-libtheora --enable-libvo-amrwbenc --enable-libgsm --enable-libopencore-amrnb --enable-libopus --enable-libspeex --enable-libvorbis --enable-librubberband`.
+
+Les scripts recalculent ces informations pour chaque archive ; elles ne sont pas supposées identiques sur Linux ou macOS. Les options CUDA du build tiers FFmpeg local ne créent aucune dépendance CUDA dans l’application Rust et ne sont pas utilisées par son pipeline.

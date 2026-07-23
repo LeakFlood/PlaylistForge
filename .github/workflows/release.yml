@@ -1,0 +1,202 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+# Pinned third-party versions — update deliberately; never use floating "latest".
+env:
+  CARGO_TERM_COLOR: always
+  YT_DLP_VERSION: "2026.07.04"
+  # BtbN dated auto-build tag (Windows + Linux static GPL). No macOS assets.
+  FFMPEG_BTBN_TAG: "autobuild-2026-07-11-13-13"
+  FFMPEG_WIN_ASSET: "ffmpeg-N-125519-g300cac3078-win64-gpl.zip"
+  FFMPEG_LINUX_ASSET: "ffmpeg-N-125519-g300cac3078-linux64-gpl.tar.xz"
+  FFMPEG_WIN_SHA256: "d8e51551c89fa6b509bf8d627ab08c53beae3d25479d075bf88feeb8eb5e67dd"
+  FFMPEG_LINUX_SHA256: "9508a682c9bc9544345550c93fbac42926ee727c918ee5f507cbc30f64548510"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: package-windows-x86_64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - name: Download pinned yt-dlp.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path vendor/bin | Out-Null
+          $ver = $env:YT_DLP_VERSION
+          $base = "https://github.com/yt-dlp/yt-dlp/releases/download/$ver"
+          Invoke-WebRequest "$base/yt-dlp.exe" -OutFile vendor/bin/yt-dlp.exe
+          Invoke-WebRequest "$base/SHA2-256SUMS" -OutFile vendor/bin/SHA2-256SUMS
+          $expected = (Get-Content vendor/bin/SHA2-256SUMS | Where-Object { $_ -match '\syt-dlp\.exe$' }) -split '\s+' | Select-Object -First 1
+          $actual = (Get-FileHash vendor/bin/yt-dlp.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected.ToLowerInvariant()) {
+            throw "yt-dlp.exe SHA-256 mismatch: expected $expected got $actual"
+          }
+          Write-Host "yt-dlp.exe checksum OK ($actual)"
+      - name: Download pinned FFmpeg (BtbN win64 gpl)
+        shell: pwsh
+        run: |
+          $tag = $env:FFMPEG_BTBN_TAG
+          $asset = $env:FFMPEG_WIN_ASSET
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/$tag/$asset"
+          New-Item -ItemType Directory -Force -Path vendor/ffmpeg | Out-Null
+          Invoke-WebRequest $url -OutFile vendor/ffmpeg/ffmpeg.zip
+          $actualArchive = (Get-FileHash vendor/ffmpeg/ffmpeg.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualArchive -ne $env:FFMPEG_WIN_SHA256) { throw "FFmpeg archive SHA-256 mismatch" }
+          Expand-Archive vendor/ffmpeg/ffmpeg.zip -DestinationPath vendor/ffmpeg/extract -Force
+          $bin = Get-ChildItem -Path vendor/ffmpeg/extract -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          $probe = Get-ChildItem -Path vendor/ffmpeg/extract -Recurse -Filter ffprobe.exe | Select-Object -First 1
+          if (-not $bin -or -not $probe) { throw "ffmpeg/ffprobe missing in archive" }
+          Copy-Item $bin.FullName vendor/bin/ffmpeg.exe -Force
+          Copy-Item $probe.FullName vendor/bin/ffprobe.exe -Force
+          $lic = Get-ChildItem -Path vendor/ffmpeg/extract -Recurse -Filter LICENSE | Select-Object -First 1
+          if ($lic) { Copy-Item $lic.FullName vendor/bin/LICENSE -Force }
+      - name: Build portable package
+        shell: pwsh
+        run: |
+          .\scripts\build-portable.ps1 `
+            -YtDlpPath (Resolve-Path vendor/bin/yt-dlp.exe).Path `
+            -FfmpegPath (Resolve-Path vendor/bin/ffmpeg.exe).Path `
+            -FfprobePath (Resolve-Path vendor/bin/ffprobe.exe).Path `
+            -YtDlpVersion $env:YT_DLP_VERSION
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: auto-download-windows-x86_64
+          path: dist/auto-download-windows-x86_64.zip
+
+  build-linux:
+    name: package-linux-x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - name: Download pinned yt-dlp_linux
+        run: |
+          mkdir -p vendor/bin
+          ver="$YT_DLP_VERSION"
+          base="https://github.com/yt-dlp/yt-dlp/releases/download/${ver}"
+          curl -fsSL "$base/yt-dlp_linux" -o vendor/bin/yt-dlp
+          curl -fsSL "$base/SHA2-256SUMS" -o vendor/bin/SHA2-256SUMS
+          expected="$(awk '/[[:space:]]yt-dlp_linux$/ {print $1; exit}' vendor/bin/SHA2-256SUMS)"
+          actual="$(sha256sum vendor/bin/yt-dlp | awk '{print $1}')"
+          test -n "$expected"
+          test "$actual" = "$expected"
+          chmod +x vendor/bin/yt-dlp
+          echo "yt-dlp_linux checksum OK ($actual)"
+      - name: Download pinned FFmpeg (BtbN linux64 gpl)
+        run: |
+          mkdir -p vendor/ffmpeg vendor/bin
+          url="https://github.com/BtbN/FFmpeg-Builds/releases/download/${FFMPEG_BTBN_TAG}/${FFMPEG_LINUX_ASSET}"
+          curl -fsSL "$url" -o vendor/ffmpeg/ffmpeg.tar.xz
+          echo "${FFMPEG_LINUX_SHA256}  vendor/ffmpeg/ffmpeg.tar.xz" | sha256sum -c -
+          tar -xJf vendor/ffmpeg/ffmpeg.tar.xz -C vendor/ffmpeg
+          bin="$(find vendor/ffmpeg -type f -name ffmpeg | head -n1)"
+          probe="$(find vendor/ffmpeg -type f -name ffprobe | head -n1)"
+          test -n "$bin" && test -n "$probe"
+          cp "$bin" vendor/bin/ffmpeg
+          cp "$probe" vendor/bin/ffprobe
+          lic="$(find vendor/ffmpeg -type f -name LICENSE | head -n1 || true)"
+          if [ -n "$lic" ]; then cp "$lic" vendor/bin/LICENSE; fi
+          chmod +x vendor/bin/ffmpeg vendor/bin/ffprobe
+      - name: Build portable package
+        run: |
+          chmod +x scripts/build-portable-linux.sh
+          ./scripts/build-portable-linux.sh \
+            --yt-dlp "$PWD/vendor/bin/yt-dlp" \
+            --ffmpeg "$PWD/vendor/bin/ffmpeg" \
+            --ffprobe "$PWD/vendor/bin/ffprobe"
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: auto-download-linux-x86_64
+          path: dist/auto-download-linux-x86_64.tar.gz
+
+  build-macos:
+    name: package-macos-${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-13
+            arch: x86_64
+            yt_asset: yt-dlp_macos
+          - os: macos-14
+            arch: aarch64
+            yt_asset: yt-dlp_macos
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+      - name: Install FFmpeg via Homebrew (native arch)
+        run: |
+          brew install ffmpeg
+          brew info ffmpeg
+          which ffmpeg
+          which ffprobe
+          file "$(which ffmpeg)"
+          file "$(which ffprobe)"
+          ffmpeg -version
+          shasum -a 256 "$(which ffmpeg)"
+      - name: Download pinned yt-dlp_macos
+        run: |
+          mkdir -p vendor/bin
+          ver="$YT_DLP_VERSION"
+          base="https://github.com/yt-dlp/yt-dlp/releases/download/${ver}"
+          curl -fsSL "$base/${{ matrix.yt_asset }}" -o vendor/bin/yt-dlp
+          curl -fsSL "$base/SHA2-256SUMS" -o vendor/bin/SHA2-256SUMS
+          expected="$(awk '/[[:space:]]yt-dlp_macos$/ {print $1; exit}' vendor/bin/SHA2-256SUMS)"
+          actual="$(shasum -a 256 vendor/bin/yt-dlp | awk '{print $1}')"
+          test -n "$expected"
+          test "$actual" = "$expected"
+          chmod +x vendor/bin/yt-dlp
+          echo "yt-dlp_macos checksum OK ($actual)"
+          file vendor/bin/yt-dlp
+      - name: Build portable package
+        run: |
+          chmod +x scripts/build-portable-macos.sh
+          ./scripts/build-portable-macos.sh \
+            --yt-dlp "$PWD/vendor/bin/yt-dlp" \
+            --ffmpeg "$(which ffmpeg)" \
+            --ffprobe "$(which ffprobe)"
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: auto-download-macos-${{ matrix.arch }}
+          path: dist/auto-download-macos-${{ matrix.arch }}.tar.gz
+
+  publish:
+    name: publish-release
+    needs: [build-windows, build-linux, build-macos]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+      - name: Collect archives
+        run: |
+          mkdir -p dist
+          find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' \) -print -exec cp {} dist/ \;
+          ls -la dist
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          files: |
+            dist/auto-download-windows-x86_64.zip
+            dist/auto-download-linux-x86_64.tar.gz
+            dist/auto-download-macos-x86_64.tar.gz
+            dist/auto-download-macos-aarch64.tar.gz
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

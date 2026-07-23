@@ -1,0 +1,8 @@
+[package]
+name = "auto_download_ytb_playlist"
+version = "0.1.0"
+edition = "2021"
+description = "Télécharge des vidéos ou playlists YouTube en MP3 ou MP4 avec yt-dlp et FFmpeg"
+readme = "README.md"
+
+[dependencies]

@@ -1,0 +1,13 @@
+FFmpeg license status
+---------------------
+The exact FFmpeg LICENSE text is copied into this folder as FFMPEG-LICENSE
+when the portable package is built, from the FFmpeg distribution used as
+the packaging source.
+
+If FFMPEG-LICENSE is missing from a package, the build did not find a
+license file next to the source ffmpeg.exe. Consult the FFmpeg build
+provider (for example gyan.dev / Chocolatey package docs) before
+redistribution.
+
+This project's packaging script prefers to copy the LICENSE file shipped
+with the FFmpeg build rather than inventing license terms.
