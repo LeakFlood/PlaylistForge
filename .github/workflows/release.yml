@@ -28,7 +28,7 @@ jobs:
     name: package-windows-x86_64
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
       - name: Download pinned yt-dlp.exe
         shell: pwsh
@@ -91,7 +91,7 @@ jobs:
     name: package-linux-x86_64
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
       - name: Download pinned yt-dlp_linux
         run: |
@@ -162,7 +162,7 @@ jobs:
             deno_asset: deno-aarch64-apple-darwin.zip
             deno_sha256: 1b2972f7ceb6df28d9600eab18d423bebb9aa18db02f01d7eb37a5b501482203
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
       - name: Install FFmpeg via Homebrew (native arch)
         run: |
