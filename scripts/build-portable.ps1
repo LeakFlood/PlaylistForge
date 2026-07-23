@@ -3,10 +3,13 @@ param(
     [string]$FfmpegPath = "",
     [string]$FfprobePath = "",
     [string]$DenoPath = "",
+    [string]$DenoVersion = "v2.9.3",
+    [string]$DenoSha256 = "60343461ac5fe3a31f4ef12667f2946bb852e20655c8610aeb7e751e87f7df3a",
     [string]$YtDlpVersion = "2026.07.04",
     [string]$ToolsSourceDir = "",
     [switch]$SkipZip,
-    [switch]$FetchStandaloneYtDlp
+    [switch]$FetchStandaloneYtDlp,
+    [switch]$FetchDeno
 )
 
 $ErrorActionPreference = "Stop"
@@ -99,6 +102,28 @@ if ($FetchStandaloneYtDlp) {
     Write-Host "    $url"
     Invoke-WebRequest -Uri $url -OutFile $target -UseBasicParsing
     $YtDlpPath = $target
+}
+
+if ($FetchDeno) {
+    if (-not $DenoVersion -or -not $DenoSha256) {
+        throw "FetchDeno requires a pinned -DenoVersion and -DenoSha256."
+    }
+    $vendorBin = Join-Path $RepoRoot "vendor\bin"
+    $vendorDeno = Join-Path $RepoRoot "vendor\deno"
+    New-Item -ItemType Directory -Force -Path $vendorBin, $vendorDeno | Out-Null
+    $archive = Join-Path $vendorDeno "deno-x86_64-pc-windows-msvc.zip"
+    $url = "https://github.com/denoland/deno/releases/download/$DenoVersion/deno-x86_64-pc-windows-msvc.zip"
+    Write-Host "==> Fetching pinned Deno $DenoVersion"
+    Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
+    $actual = Get-FileSha256 $archive
+    if ($actual -ne $DenoSha256.ToLowerInvariant()) {
+        throw "Deno archive SHA-256 mismatch: expected $DenoSha256 got $actual"
+    }
+    Expand-Archive -LiteralPath $archive -DestinationPath $vendorDeno -Force
+    $downloadedDeno = Join-Path $vendorDeno "deno.exe"
+    $cachedDeno = Join-Path $vendorBin "deno.exe"
+    Copy-Item -LiteralPath $downloadedDeno -Destination $cachedDeno -Force
+    $DenoPath = $cachedDeno
 }
 
 Write-Host "==> cargo build --release"
@@ -234,6 +259,7 @@ ffprobe
 
 Deno
   version  : $denoVersion
+  pinned fetch version (if used): $DenoVersion
   source   : $deno
   path     : deno.exe
   SHA-256  : $(Get-FileSha256 $packagedDeno)

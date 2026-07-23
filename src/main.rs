@@ -1,6 +1,7 @@
+use std::collections::VecDeque;
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -9,6 +10,15 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+mod ui;
+
+use ui::{
+    build_ui_render_options, clear_progress_area, conversion_percent, draw_compact_frame,
+    format_final_summary, open_output_command_for, parse_ffmpeg_out_time_ms,
+    parse_ffmpeg_progress_end, parse_ffmpeg_speed, parse_pf_progress_line, print_event_line,
+    push_log_line, yt_dlp_progress_args, ProgressState, TerminalGuard, UiEvent, UiRenderOptions,
+};
 
 const MAX_TITLE_CHARS: usize = 150;
 const DEFAULT_OUTPUT_DIR: &str = "downloads";
@@ -22,10 +32,14 @@ const MAX_NETWORK_CONCURRENCY_SOFT: usize = 24;
 const MAX_NETWORK_CONCURRENCY_HARD: usize = 32;
 const STDERR_TRUNCATE_CHARS: usize = 800;
 const MIN_DENO_VERSION: (u32, u32, u32) = (2, 3, 0);
+const LOG_BUFFER_CAPACITY: usize = 40;
+const PROGRESS_REDRAW_MS: u64 = 150;
+const PROGRESS_BAR_WIDTH: usize = 24;
+const PF_PROGRESS_PREFIX: &str = "PF_PROGRESS|";
 static STEM_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 const HELP: &str = "\
-auto_download_ytb_playlist — download YouTube media as MP3 or MP4
+PlaylistForge (auto_download_ytb_playlist) — download YouTube media as MP3 or MP4
 
 Usage:
   auto_download_ytb_playlist
@@ -70,6 +84,13 @@ Options:
   --ffmpeg-threads N     FFmpeg -threads for MP3 encoding only (1-16).
                          Overrides the profile for threads only. Does not
                          force MP4 re-encode.
+  --logs MODE            Console presentation (default: compact).
+                         compact   progress bar + concise status lines
+                         verbose   inherit yt-dlp/FFmpeg terminal output
+  --verbose              Alias for `--logs verbose`
+  --no-color             Disable ANSI colors and in-place redraw
+  --open-output          Open the output folder when finished (CLI default: off)
+  --no-open-output       Do not open the output folder (default for CLI)
   --use-system-certs     Use the system certificate store instead of
                          yt-dlp’s certifi bundle (--compat-options
                          no-certifi). Useful with a local, corporate, or
@@ -84,6 +105,7 @@ Examples:
   auto_download_ytb_playlist --performance safe \"URL\"
   auto_download_ytb_playlist --performance fast \"URL_PLAYLIST\"
   auto_download_ytb_playlist --performance auto --jobs 4 \"URL_PLAYLIST\"
+  auto_download_ytb_playlist --logs verbose --open-output \"URL\"
   auto_download_ytb_playlist --use-system-certs \"URL_PLAYLIST\"
   auto_download_ytb_playlist --output \"media\" --use-system-certs \"URL_PLAYLIST\"
 
@@ -102,11 +124,39 @@ Notes:
   Autoconfiguration is local and deterministic: no network speed test,
   disk benchmark, or GPU/CUDA detection.
   In a portable package, yt-dlp, FFmpeg, and Deno next to this binary are
-  preferred over PATH. Deno 2.3.0 or newer is required for YouTube's
-  JavaScript challenges and is passed explicitly to every yt-dlp command.
+  preferred over PATH. When available, Deno 2.3.0 or newer handles YouTube's
+  JavaScript challenges and is passed explicitly to every network operation.
+  A Cargo-built binary can continue without Deno with reduced reliability.
+  Colors follow the terminal: disabled when stdout is not a TTY, when
+  `--no-color` is set, or when the NO_COLOR environment variable is set.
 
 Playlist exit status: non-zero if any entry failed after the full run.
 ";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogMode {
+    Compact,
+    Verbose,
+}
+
+impl LogMode {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "compact" => Ok(Self::Compact),
+            "verbose" => Ok(Self::Verbose),
+            other => Err(format!(
+                "invalid --logs value `{other}` (expected compact or verbose)"
+            )),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Verbose => "logs détaillés",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
@@ -180,6 +230,10 @@ struct Config {
     audio_quality: Option<AudioQuality>,
     video_quality: Option<VideoQuality>,
     use_system_certs: bool,
+    log_mode: LogMode,
+    open_output: bool,
+    no_color: bool,
+    is_interactive: bool,
     requested: RequestedPerformance,
     resolved: ResolvedPerformance,
     tools: Option<ExternalTools>,
@@ -225,7 +279,7 @@ struct ExternalTools {
     yt_dlp: ResolvedTool,
     ffmpeg: ResolvedTool,
     ffprobe: Option<ResolvedTool>,
-    deno: ResolvedTool,
+    deno: Option<ResolvedTool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -239,6 +293,7 @@ enum LocalToolKind {
 struct VideoMetadata {
     id: String,
     title: String,
+    duration_seconds: Option<f64>,
 }
 
 struct PlaylistMetadata {
@@ -471,10 +526,12 @@ fn mp4_format_selector(quality: VideoQuality) -> &'static str {
 
 fn yt_dlp_command(tools: &ExternalTools, use_system_certs: bool) -> Command {
     let mut command = Command::new(&tools.yt_dlp.path);
-    command.args([
-        "--js-runtimes",
-        &format!("deno:{}", tools.deno.path.to_string_lossy()),
-    ]);
+    if let Some(deno) = &tools.deno {
+        command.args([
+            "--js-runtimes",
+            &format!("deno:{}", deno.path.to_string_lossy()),
+        ]);
+    }
     if use_system_certs {
         command.args(["--compat-options", "no-certifi"]);
     }
@@ -634,7 +691,11 @@ fn resolve_external_tools_for_os(
             path_command_name(ToolKind::Ffmpeg),
         )?,
         ffprobe: resolve_optional_local_tool(executable_dir, ffprobe_name),
-        deno: resolve_tool(executable_dir, deno_name, path_command_name(ToolKind::Deno))?,
+        deno: Some(resolve_tool(
+            executable_dir,
+            deno_name,
+            path_command_name(ToolKind::Deno),
+        )?),
     })
 }
 
@@ -672,11 +733,6 @@ fn print_external_tools(tools: &ExternalTools) {
             tool_source_label(ffprobe.source)
         );
     }
-    println!(
-        "Deno: {} (source: {})",
-        tools.deno.path.display(),
-        tool_source_label(tools.deno.source)
-    );
 }
 
 fn max_attempts(retries: u32) -> u32 {
@@ -707,6 +763,7 @@ fn with_retry<T, F, S>(
     description: &str,
     retries: u32,
     mut sleep_fn: S,
+    quiet: bool,
     mut attempt_fn: F,
 ) -> Result<T, String>
 where
@@ -721,10 +778,14 @@ where
             Ok(value) => return Ok(value),
             Err(error) => {
                 last_error = truncate_message(&error);
-                eprintln!("yt-dlp failed during {description} (attempt {attempt}/{attempts})");
+                if !quiet {
+                    eprintln!("yt-dlp failed during {description} (attempt {attempt}/{attempts})");
+                }
                 if attempt < attempts {
                     let delay = retry_delay_secs_after_attempt(attempt);
-                    eprintln!("retrying in {delay}s…");
+                    if !quiet {
+                        eprintln!("retrying in {delay}s…");
+                    }
                     sleep_fn(delay);
                 }
             }
@@ -747,7 +808,7 @@ fn run_yt_dlp_output_with_retry(
     retries: u32,
     mut command_factory: impl FnMut() -> Command,
 ) -> Result<Output, String> {
-    with_retry(description, retries, default_sleep, |_| {
+    with_retry(description, retries, default_sleep, false, |_| {
         let output = command_factory()
             .output()
             .map_err(|error| format!("failed to run yt-dlp: {error}"))?;
@@ -767,18 +828,19 @@ fn run_yt_dlp_output_with_retry(
 fn run_yt_dlp_status_with_retry(
     description: &str,
     retries: u32,
+    quiet: bool,
     mut before_attempt: impl FnMut(u32),
-    mut command_factory: impl FnMut() -> Command,
+    mut on_failure: impl FnMut(u32, u32, &str),
+    mut command_factory: impl FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
-    with_retry(description, retries, default_sleep, |attempt| {
+    with_retry(description, retries, default_sleep, quiet, |attempt| {
         before_attempt(attempt);
-        let status = command_factory()
-            .status()
-            .map_err(|error| format!("failed to run yt-dlp: {error}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("exited with status {}", status_code(status)))
+        match command_factory() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                on_failure(attempt, max_attempts(retries), &error);
+                Err(error)
+            }
         }
     })
 }
@@ -907,6 +969,9 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut jobs: Option<usize> = None;
     let mut concurrent_fragments: Option<usize> = None;
     let mut ffmpeg_threads: Option<usize> = None;
+    let mut log_mode = LogMode::Compact;
+    let mut open_output = false;
+    let mut no_color = false;
     let mut help = false;
 
     let mut index = 1usize;
@@ -915,6 +980,14 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         match arg {
             "--help" | "-h" => help = true,
             "--use-system-certs" => use_system_certs = true,
+            "--verbose" => log_mode = LogMode::Verbose,
+            "--no-color" => no_color = true,
+            "--open-output" => open_output = true,
+            "--no-open-output" => open_output = false,
+            "--logs" => {
+                let value = take_value(args, &mut index, "--logs")?;
+                log_mode = LogMode::parse(value)?;
+            }
             "--format" => {
                 let value = take_value(args, &mut index, "--format")?;
                 format = OutputFormat::parse(value)?;
@@ -1020,6 +1093,10 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         audio_quality,
         video_quality,
         use_system_certs,
+        log_mode,
+        open_output,
+        no_color,
+        is_interactive: false,
         requested,
         resolved,
         tools: None,
@@ -1428,7 +1505,7 @@ fn video_metadata_yt_dlp_args(url: &str) -> Vec<String> {
     vec![
         "--no-playlist".into(),
         "--print".into(),
-        "%(id)s\t%(title)s".into(),
+        "%(id)s\t%(title)s\t%(duration)s".into(),
         url.into(),
     ]
 }
@@ -1476,6 +1553,20 @@ fn audio_download_yt_dlp_args(
     ]
 }
 
+fn audio_download_yt_dlp_args_compact(
+    template: &str,
+    url: &str,
+    concurrent_fragments: usize,
+) -> Vec<String> {
+    let mut args = yt_dlp_progress_args();
+    args.extend(audio_download_yt_dlp_args(
+        template,
+        url,
+        concurrent_fragments,
+    ));
+    args
+}
+
 fn mp4_download_yt_dlp_args(
     selector: &str,
     template: &str,
@@ -1502,10 +1593,53 @@ fn mp4_download_yt_dlp_args(
     ]
 }
 
+fn mp4_download_yt_dlp_args_compact(
+    selector: &str,
+    template: &str,
+    url: &str,
+    concurrent_fragments: usize,
+) -> Vec<String> {
+    let mut args = yt_dlp_progress_args();
+    args.extend(mp4_download_yt_dlp_args(
+        selector,
+        template,
+        url,
+        concurrent_fragments,
+    ));
+    args
+}
+
 fn ffmpeg_mp3_args(input: &str, output: &str, bitrate: &str, threads: usize) -> Vec<String> {
     vec![
         "-nostdin".into(),
         "-y".into(),
+        "-i".into(),
+        input.into(),
+        "-map".into(),
+        "0:a:0".into(),
+        "-vn".into(),
+        "-codec:a".into(),
+        "libmp3lame".into(),
+        "-b:a".into(),
+        bitrate.into(),
+        "-threads".into(),
+        threads.to_string(),
+        output.into(),
+    ]
+}
+
+fn ffmpeg_mp3_args_compact(
+    input: &str,
+    output: &str,
+    bitrate: &str,
+    threads: usize,
+) -> Vec<String> {
+    vec![
+        "-nostdin".into(),
+        "-y".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-nostats".into(),
         "-i".into(),
         input.into(),
         "-map".into(),
@@ -1691,6 +1825,7 @@ fn aggregate_entry_results(mut results: Vec<EntryResult>) -> PlaylistSummary {
     summary
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn progress_label(position: usize, total: usize) -> String {
     let width = index_width(total);
     format!("[{position:0width$}/{total:0width$}]")
@@ -1887,6 +2022,43 @@ fn first_non_empty_line(stdout: &str) -> Option<&str> {
     stdout.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
+fn parse_duration_field(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if is_missing_yt_field(trimmed) {
+        return None;
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+fn parse_video_metadata_line(line: &str) -> Result<VideoMetadata, String> {
+    let mut parts = line.splitn(3, '\t');
+    let id = parts
+        .next()
+        .ok_or_else(|| format!("unexpected metadata format (missing id): {line}"))?
+        .trim();
+    let title = parts
+        .next()
+        .ok_or_else(|| format!("unexpected metadata format (missing title): {line}"))?
+        .trim();
+    let duration_raw = parts.next().unwrap_or("").trim();
+
+    if is_missing_yt_field(id) {
+        return Err("video id from yt-dlp is empty".into());
+    }
+    if is_missing_yt_field(title) {
+        return Err("video title from yt-dlp is empty".into());
+    }
+
+    Ok(VideoMetadata {
+        id: id.to_string(),
+        title: title.to_string(),
+        duration_seconds: parse_duration_field(duration_raw),
+    })
+}
+
 fn fetch_video_metadata(
     url: &str,
     use_system_certs: bool,
@@ -1903,24 +2075,7 @@ fn fetch_video_metadata(
     let line = first_non_empty_line(&stdout)
         .ok_or_else(|| "yt-dlp metadata query returned empty stdout".to_string())?;
 
-    let (id, title) = line
-        .split_once('\t')
-        .ok_or_else(|| format!("unexpected metadata format (missing tab): {line}"))?;
-
-    let id = id.trim();
-    let title = title.trim();
-
-    if is_missing_yt_field(id) {
-        return Err("video id from yt-dlp is empty".into());
-    }
-    if is_missing_yt_field(title) {
-        return Err("video title from yt-dlp is empty".into());
-    }
-
-    Ok(VideoMetadata {
-        id: id.to_string(),
-        title: title.to_string(),
-    })
+    parse_video_metadata_line(line)
 }
 
 fn probe_playlist(
@@ -2144,6 +2299,262 @@ fn verify_output_file(path: &Path, kind: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone)]
+struct ItemUiContext {
+    index: usize,
+    total: usize,
+    tx: mpsc::Sender<UiEvent>,
+    log_mode: LogMode,
+}
+
+fn emit_ui(ui: &ItemUiContext, event: UiEvent) {
+    let _ = ui.tx.send(event);
+}
+
+fn drain_stream_lines<R, F>(reader: R, mut on_line: F)
+where
+    R: std::io::Read + Send,
+    F: FnMut(String),
+{
+    let buffered = BufReader::new(reader);
+    for line in buffered.lines().map_while(Result::ok) {
+        on_line(line);
+    }
+}
+
+fn run_yt_dlp_compact(mut command: Command, ui: &ItemUiContext) -> Result<(), String> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("failed to run yt-dlp: {error}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "yt-dlp stdout missing".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "yt-dlp stderr missing".to_string())?;
+
+    let tx_out = ui.tx.clone();
+    let index_out = ui.index;
+    let stdout_handle = thread::spawn(move || {
+        let mut logs = VecDeque::new();
+        drain_stream_lines(stdout, |line| {
+            if let Some(progress) = parse_pf_progress_line(&line) {
+                let _ = tx_out.send(UiEvent::DownloadProgress {
+                    index: index_out,
+                    progress,
+                });
+            } else {
+                push_log_line(&mut logs, &line);
+            }
+        });
+        logs
+    });
+
+    let tx_err = ui.tx.clone();
+    let index_err = ui.index;
+    let stderr_handle = thread::spawn(move || {
+        let mut logs = VecDeque::new();
+        drain_stream_lines(stderr, |line| {
+            if let Some(progress) = parse_pf_progress_line(&line) {
+                let _ = tx_err.send(UiEvent::DownloadProgress {
+                    index: index_err,
+                    progress,
+                });
+            } else {
+                push_log_line(&mut logs, &line);
+            }
+        });
+        logs
+    });
+
+    let status = child
+        .wait()
+        .map_err(|error| format!("failed to wait for yt-dlp: {error}"))?;
+    let mut logs = stdout_handle.join().unwrap_or_else(|_| VecDeque::new());
+    if let Ok(mut stderr_logs) = stderr_handle.join() {
+        logs.append(&mut stderr_logs);
+    }
+
+    if status.success() {
+        Ok(())
+    } else {
+        for line in logs.iter().take(8) {
+            let _ = ui.tx.send(UiEvent::LogLine {
+                message: format!("! {line}"),
+            });
+        }
+        let detail = if logs.is_empty() {
+            format!("exited with status {}", status_code(status))
+        } else {
+            format!(
+                "exited with status {}: {}",
+                status_code(status),
+                truncate_message(&logs.into_iter().collect::<Vec<_>>().join(" | "))
+            )
+        };
+        Err(detail)
+    }
+}
+
+fn run_ffmpeg_compact(
+    mut command: Command,
+    ui: &ItemUiContext,
+    duration_seconds: Option<f64>,
+) -> Result<(), String> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("failed to run ffmpeg: {error}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ffmpeg stdout missing".to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "ffmpeg stderr missing".to_string())?;
+
+    let tx = ui.tx.clone();
+    let index = ui.index;
+    let stdout_handle = thread::spawn(move || {
+        let mut last_speed: Option<String> = None;
+        drain_stream_lines(stdout, |line| {
+            if let Some(secs) = parse_ffmpeg_out_time_ms(&line) {
+                let percent = conversion_percent(secs, duration_seconds);
+                let _ = tx.send(UiEvent::ConversionProgress {
+                    index,
+                    percent,
+                    processed_secs: Some(secs),
+                    speed: last_speed.clone(),
+                });
+            } else if let Some(speed) = parse_ffmpeg_speed(&line) {
+                last_speed = Some(speed);
+            } else {
+                let _ = parse_ffmpeg_progress_end(&line);
+            }
+        });
+    });
+
+    let stderr_handle = thread::spawn(move || {
+        let mut logs = VecDeque::new();
+        drain_stream_lines(stderr, |line| {
+            push_log_line(&mut logs, &line);
+        });
+        logs
+    });
+
+    let status = child
+        .wait()
+        .map_err(|error| format!("failed to wait for ffmpeg: {error}"))?;
+    let _ = stdout_handle.join();
+    let logs = stderr_handle.join().unwrap_or_default();
+
+    if status.success() {
+        Ok(())
+    } else {
+        let detail = if logs.is_empty() {
+            format!("ffmpeg exited with status {}", status_code(status))
+        } else {
+            format!(
+                "ffmpeg exited with status {}: {}",
+                status_code(status),
+                truncate_message(&logs.into_iter().collect::<Vec<_>>().join(" | "))
+            )
+        };
+        Err(detail)
+    }
+}
+
+fn open_output_directory(path: &Path) -> Result<(), String> {
+    if !path.is_dir() {
+        return Err(format!("output folder does not exist: {}", path.display()));
+    }
+    let (program, args) = open_output_command_for(current_target_os(), path)?;
+    let status = Command::new(&program)
+        .args(&args)
+        .status()
+        .map_err(|error| format!("failed to open folder with `{program}`: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{program}` exited with status {}",
+            status_code(status)
+        ))
+    }
+}
+
+fn spawn_ui_thread(
+    total: usize,
+    options: UiRenderOptions,
+    rx: mpsc::Receiver<UiEvent>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let _guard = TerminalGuard::new(
+            options.tty && options.color && options.log_mode == LogMode::Compact,
+        );
+        let mut state = ProgressState::new(total);
+        let mut drawn_lines = 0usize;
+        let mut last_draw = Instant::now()
+            .checked_sub(Duration::from_millis(PROGRESS_REDRAW_MS))
+            .unwrap_or_else(Instant::now);
+        let compact_live = options.log_mode == LogMode::Compact && options.tty && options.color;
+
+        while let Ok(event) = rx.recv() {
+            if let UiEvent::LogLine { message } = &event {
+                if compact_live && drawn_lines > 0 {
+                    clear_progress_area(drawn_lines);
+                    drawn_lines = 0;
+                }
+                println!("{message}");
+                state.apply(&event);
+                continue;
+            }
+
+            state.apply(&event);
+
+            match options.log_mode {
+                LogMode::Verbose => {
+                    print_event_line(&event, total);
+                }
+                LogMode::Compact => {
+                    if compact_live {
+                        let due = last_draw.elapsed() >= Duration::from_millis(PROGRESS_REDRAW_MS)
+                            || matches!(
+                                event,
+                                UiEvent::Downloaded { .. }
+                                    | UiEvent::Skipped { .. }
+                                    | UiEvent::Failed { .. }
+                                    | UiEvent::Started { .. }
+                                    | UiEvent::Retry { .. }
+                                    | UiEvent::Converting { .. }
+                            );
+                        if due {
+                            if drawn_lines > 0 {
+                                clear_progress_area(drawn_lines);
+                            }
+                            drawn_lines = draw_compact_frame(&state, &options);
+                            last_draw = Instant::now();
+                        }
+                    } else {
+                        print_event_line(&event, total);
+                    }
+                }
+            }
+        }
+
+        if compact_live && drawn_lines > 0 {
+            clear_progress_area(drawn_lines);
+            let _ = draw_compact_frame(&state, &options);
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn download_audio_temp(
     url: &str,
@@ -2154,23 +2565,56 @@ fn download_audio_temp(
     retries: u32,
     concurrent_fragments: usize,
     tools: &ExternalTools,
+    ui: Option<&ItemUiContext>,
 ) -> Result<PathBuf, String> {
+    let compact = ui.is_some_and(|ctx| ctx.log_mode == LogMode::Compact);
+    let quiet = compact;
     let status_result = run_yt_dlp_status_with_retry(
         "audio download",
         retries,
+        quiet,
         |attempt| {
             if attempt > 1 {
                 cleanup_temp_stem(tmp_dir, stem);
             }
         },
+        |attempt, max_attempts, reason| {
+            if let Some(ui) = ui {
+                emit_ui(
+                    ui,
+                    UiEvent::Retry {
+                        index: ui.index,
+                        attempt,
+                        max_attempts,
+                        reason: truncate_message(reason),
+                    },
+                );
+            }
+        },
         || {
             let mut command = yt_dlp_command(tools, use_system_certs);
-            command.args(audio_download_yt_dlp_args(
-                template,
-                url,
-                concurrent_fragments,
-            ));
-            command
+            if compact {
+                command.args(audio_download_yt_dlp_args_compact(
+                    template,
+                    url,
+                    concurrent_fragments,
+                ));
+                run_yt_dlp_compact(command, ui.expect("compact ui"))
+            } else {
+                command.args(audio_download_yt_dlp_args(
+                    template,
+                    url,
+                    concurrent_fragments,
+                ));
+                let status = command
+                    .status()
+                    .map_err(|error| format!("failed to run yt-dlp: {error}"))?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("exited with status {}", status_code(status)))
+                }
+            }
         },
     );
     if status_result.is_err() {
@@ -2193,26 +2637,41 @@ fn convert_to_mp3(
     bitrate: &str,
     threads: usize,
     tools: &ExternalTools,
+    ui: Option<&ItemUiContext>,
+    duration_seconds: Option<f64>,
 ) -> Result<(), String> {
     let input_str = path_as_str(input)?;
     let output_str = path_as_str(output)?;
+    let compact = ui.is_some_and(|ctx| ctx.log_mode == LogMode::Compact);
 
-    let status = ffmpeg_command(tools)
-        .args(ffmpeg_mp3_args(input_str, output_str, bitrate, threads))
-        .status()
-        .map_err(|error| format!("failed to run ffmpeg: {error}"))?;
+    if compact {
+        if let Some(ui) = ui {
+            emit_ui(ui, UiEvent::Converting { index: ui.index });
+        }
+        let mut command = ffmpeg_command(tools);
+        command.args(ffmpeg_mp3_args_compact(
+            input_str, output_str, bitrate, threads,
+        ));
+        run_ffmpeg_compact(command, ui.expect("compact ui"), duration_seconds)
+    } else {
+        let status = ffmpeg_command(tools)
+            .args(ffmpeg_mp3_args(input_str, output_str, bitrate, threads))
+            .status()
+            .map_err(|error| format!("failed to run ffmpeg: {error}"))?;
 
-    if !status.success() {
-        return Err(format!("ffmpeg exited with status {}", status_code(status)));
+        if !status.success() {
+            return Err(format!("ffmpeg exited with status {}", status_code(status)));
+        }
+        Ok(())
     }
-
-    Ok(())
 }
 
 fn download_and_convert_mp3(
     url: &str,
     final_path: &Path,
     config: &Config,
+    ui: Option<&ItemUiContext>,
+    duration_seconds: Option<f64>,
 ) -> Result<(Duration, Duration), String> {
     let tools = config.tools()?;
     let tmp_dir = config.tmp_dir();
@@ -2220,7 +2679,9 @@ fn download_and_convert_mp3(
     let template = yt_dlp_output_template(&tmp_dir, &stem)?;
     let bitrate = config.resolved_audio_quality().as_bitrate();
 
-    println!("downloading audio…");
+    if config.log_mode == LogMode::Verbose {
+        println!("downloading audio…");
+    }
     let download_start = Instant::now();
     let temp_path = download_audio_temp(
         url,
@@ -2231,13 +2692,18 @@ fn download_and_convert_mp3(
         config.retries(),
         config.concurrent_fragments(),
         tools,
+        ui,
     )?;
     let download_duration = download_start.elapsed();
-    println!("downloaded temp: {}", temp_path.display());
+    if config.log_mode == LogMode::Verbose {
+        println!("downloaded temp: {}", temp_path.display());
+    }
 
     let encoded_stem = unique_stem()?;
     let encoded_path = staged_output_path(final_path, &encoded_stem)?;
-    println!("converting to MP3 {bitrate}…");
+    if config.log_mode == LogMode::Verbose {
+        println!("converting to MP3 {bitrate}…");
+    }
     let conversion_start = Instant::now();
     let conversion_result = convert_to_mp3(
         &temp_path,
@@ -2245,6 +2711,8 @@ fn download_and_convert_mp3(
         bitrate,
         config.ffmpeg_threads(),
         tools,
+        ui,
+        duration_seconds,
     );
     if let Err(error) = conversion_result {
         let _ = fs::remove_file(&encoded_path);
@@ -2260,32 +2728,72 @@ fn download_and_convert_mp3(
     Ok((download_duration, conversion_duration))
 }
 
-fn download_mp4(url: &str, final_path: &Path, config: &Config) -> Result<Duration, String> {
+fn download_mp4(
+    url: &str,
+    final_path: &Path,
+    config: &Config,
+    ui: Option<&ItemUiContext>,
+) -> Result<Duration, String> {
     let tools = config.tools()?;
     let tmp_dir = config.tmp_dir();
     let stem = unique_stem()?;
     let template = yt_dlp_output_template(&tmp_dir, &stem)?;
     let selector = mp4_format_selector(config.resolved_video_quality());
+    let compact = ui.is_some_and(|ctx| ctx.log_mode == LogMode::Compact);
+    let quiet = compact;
 
-    println!("downloading MP4 ({selector})…");
+    if config.log_mode == LogMode::Verbose {
+        println!("downloading MP4 ({selector})…");
+    }
     let download_start = Instant::now();
     let status_result = run_yt_dlp_status_with_retry(
         "mp4 download",
         config.retries(),
+        quiet,
         |attempt| {
             if attempt > 1 {
                 cleanup_temp_stem(&tmp_dir, &stem);
             }
         },
+        |attempt, max_attempts, reason| {
+            if let Some(ui) = ui {
+                emit_ui(
+                    ui,
+                    UiEvent::Retry {
+                        index: ui.index,
+                        attempt,
+                        max_attempts,
+                        reason: truncate_message(reason),
+                    },
+                );
+            }
+        },
         || {
             let mut command = yt_dlp_command(tools, config.use_system_certs);
-            command.args(mp4_download_yt_dlp_args(
-                selector,
-                &template,
-                url,
-                config.concurrent_fragments(),
-            ));
-            command
+            if compact {
+                command.args(mp4_download_yt_dlp_args_compact(
+                    selector,
+                    &template,
+                    url,
+                    config.concurrent_fragments(),
+                ));
+                run_yt_dlp_compact(command, ui.expect("compact ui"))
+            } else {
+                command.args(mp4_download_yt_dlp_args(
+                    selector,
+                    &template,
+                    url,
+                    config.concurrent_fragments(),
+                ));
+                let status = command
+                    .status()
+                    .map_err(|error| format!("failed to run yt-dlp: {error}"))?;
+                if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("exited with status {}", status_code(status)))
+                }
+            }
         },
     );
     if status_result.is_err() {
@@ -2300,7 +2808,9 @@ fn download_mp4(url: &str, final_path: &Path, config: &Config) -> Result<Duratio
             return Err(error);
         }
     };
-    println!("downloaded temp: {}", temp_path.display());
+    if config.log_mode == LogMode::Verbose {
+        println!("downloaded temp: {}", temp_path.display());
+    }
 
     move_file(&temp_path, final_path)?;
     verify_output_file(final_path, "MP4")?;
@@ -2312,6 +2822,7 @@ fn process_video(
     output_dir: &Path,
     filename_prefix: Option<&str>,
     config: &Config,
+    ui: Option<&ItemUiContext>,
 ) -> Result<ProcessResult, String> {
     let total_start = Instant::now();
 
@@ -2330,29 +2841,62 @@ fn process_video(
     let metadata_duration = metadata_start.elapsed();
 
     let final_path = final_media_path(output_dir, &metadata, filename_prefix, config);
-    println!(
-        "video: {} [{}] requested={}",
-        metadata.title,
-        metadata.id,
-        config.requested_quality_label()
-    );
+    if let Some(ui) = ui {
+        emit_ui(
+            ui,
+            UiEvent::Started {
+                index: ui.index,
+                total: ui.total,
+                title: metadata.title.clone(),
+            },
+        );
+    } else if config.log_mode == LogMode::Verbose {
+        println!(
+            "video: {} [{}] requested={}",
+            metadata.title,
+            metadata.id,
+            config.requested_quality_label()
+        );
+    }
 
     if existing_non_empty_file(&final_path)? {
-        return Ok(ProcessResult {
-            status: ProcessStatus::Skipped(final_path),
+        let result = ProcessResult {
+            status: ProcessStatus::Skipped(final_path.clone()),
             timings: ProcessingTimings {
                 metadata: metadata_duration,
                 download: Duration::ZERO,
                 conversion: Duration::ZERO,
                 total: total_start.elapsed(),
             },
-        });
+        };
+        if let Some(ui) = ui {
+            emit_ui(
+                ui,
+                UiEvent::Skipped {
+                    index: ui.index,
+                    path: final_path,
+                },
+            );
+        }
+        return Ok(result);
     }
 
     let (download_duration, conversion_duration) = match config.format {
-        OutputFormat::Mp3 => download_and_convert_mp3(url, &final_path, config)?,
-        OutputFormat::Mp4 => (download_mp4(url, &final_path, config)?, Duration::ZERO),
+        OutputFormat::Mp3 => {
+            download_and_convert_mp3(url, &final_path, config, ui, metadata.duration_seconds)?
+        }
+        OutputFormat::Mp4 => (download_mp4(url, &final_path, config, ui)?, Duration::ZERO),
     };
+
+    if let Some(ui) = ui {
+        emit_ui(
+            ui,
+            UiEvent::Downloaded {
+                index: ui.index,
+                path: final_path.clone(),
+            },
+        );
+    }
 
     Ok(ProcessResult {
         status: ProcessStatus::Downloaded(final_path),
@@ -2365,7 +2909,11 @@ fn process_video(
     })
 }
 
-fn process_playlist(url: &str, playlist: &PlaylistMetadata, config: &Config) -> Result<(), String> {
+fn process_playlist(
+    url: &str,
+    playlist: &PlaylistMetadata,
+    config: &Config,
+) -> Result<(PathBuf, Option<String>), String> {
     let output_dir = playlist_output_dir(&config.output_dir, playlist);
     fs::create_dir_all(&output_dir)
         .map_err(|error| format!("cannot create {}: {error}", output_dir.display()))?;
@@ -2443,40 +2991,57 @@ fn process_playlist(url: &str, playlist: &PlaylistMetadata, config: &Config) -> 
     let output_dir = Arc::new(output_dir);
     let wall_start = Instant::now();
 
-    let results = run_bounded_pool(config.jobs(), tasks, move |task| {
-        let label = progress_label(task.position, total);
-        println!("{label} démarrage");
+    let ui_options = build_ui_render_options(config.log_mode, config.no_color);
+    let (ui_tx, ui_rx) = mpsc::channel::<UiEvent>();
+    let ui_thread = spawn_ui_thread(total, ui_options, ui_rx);
+    let ui_tx = Arc::new(ui_tx);
 
-        let outcome = process_video(
-            &task.entry.url,
-            output_dir.as_path(),
-            Some(task.filename_prefix.as_str()),
-            config.as_ref(),
-        );
+    let results = run_bounded_pool(config.jobs(), tasks, {
+        let ui_tx = Arc::clone(&ui_tx);
+        let config = Arc::clone(&config);
+        let output_dir = Arc::clone(&output_dir);
+        move |task| {
+            let ui = ItemUiContext {
+                index: task.position,
+                total,
+                tx: (*ui_tx).clone(),
+                log_mode: config.log_mode,
+            };
 
-        match &outcome {
-            Ok(result) => {
-                match &result.status {
-                    ProcessStatus::Downloaded(path) => {
-                        println!("{label} téléchargé : {}", path.display());
-                    }
-                    ProcessStatus::Skipped(path) => {
-                        println!("{label} déjà présent : {}", path.display());
-                    }
+            let outcome = process_video(
+                &task.entry.url,
+                output_dir.as_path(),
+                Some(task.filename_prefix.as_str()),
+                config.as_ref(),
+                Some(&ui),
+            );
+
+            if let Err(error) = &outcome {
+                emit_ui(
+                    &ui,
+                    UiEvent::Failed {
+                        index: ui.index,
+                        error: error.clone(),
+                    },
+                );
+            } else if config.log_mode == LogMode::Verbose {
+                if let Ok(result) = &outcome {
+                    println!("{}", format_process_timing_lines(config.format, result));
                 }
-                println!("{}", format_process_timing_lines(config.format, result));
             }
-            Err(error) => {
-                println!("{label} échec : {error}");
-            }
-        }
 
-        EntryResult {
-            index: task.entry.index,
-            video_id: task.entry.id,
-            outcome,
+            EntryResult {
+                index: task.entry.index,
+                video_id: task.entry.id,
+                outcome,
+            }
         }
-    })?;
+    });
+
+    drop(ui_tx);
+    let _ = ui_thread.join();
+
+    let results = results?;
     let wall = wall_start.elapsed();
 
     if results.len() != total {
@@ -2487,15 +3052,26 @@ fn process_playlist(url: &str, playlist: &PlaylistMetadata, config: &Config) -> 
     }
 
     let summary = aggregate_entry_results(results);
+    let failure_lines: Vec<(usize, String)> = summary
+        .failures
+        .iter()
+        .map(|(index, video_id, error)| (*index, format!("{video_id}: {error}")))
+        .collect();
 
     println!();
-    println!("Playlist terminée");
-    println!("Téléchargés : {}", summary.downloaded);
-    println!("Déjà présents : {}", summary.skipped);
-    println!("Échecs : {}", summary.failed);
-    println!("Total : {total}");
+    println!(
+        "{}",
+        format_final_summary(
+            summary.downloaded,
+            summary.skipped,
+            summary.failed,
+            total,
+            output_dir.as_path(),
+            &format_duration_secs(wall),
+            &failure_lines,
+        )
+    );
     println!();
-    println!("Temps mur total : {}s", format_duration_secs(wall));
     println!(
         "Somme métadonnées : {}s",
         format_duration_secs(summary.timings_sum.metadata)
@@ -2527,19 +3103,17 @@ fn process_playlist(url: &str, playlist: &PlaylistMetadata, config: &Config) -> 
     }
 
     if summary.failed > 0 {
-        println!();
-        println!("Détail des échecs :");
-        for (index, video_id, error) in &summary.failures {
-            println!("- [{index}] {video_id}: {error}");
-        }
-        return Err(format!(
-            "playlist completed with {} failed entr{}",
-            summary.failed,
-            if summary.failed == 1 { "y" } else { "ies" }
+        return Ok((
+            output_dir.as_path().to_path_buf(),
+            Some(format!(
+                "playlist completed with {} failed entr{}",
+                summary.failed,
+                if summary.failed == 1 { "y" } else { "ies" }
+            )),
         ));
     }
 
-    Ok(())
+    Ok((output_dir.as_path().to_path_buf(), None))
 }
 
 fn strip_line_ending(line: &str) -> String {
@@ -2712,7 +3286,7 @@ fn prompt_required_url<S: PromptSource>(source: &mut S) -> Result<String, String
 
 fn print_interactive_banner() {
     println!("========================================");
-    println!(" YouTube Playlist Downloader");
+    println!(" PlaylistForge");
     println!("========================================");
     println!("Téléchargement vidéo ou playlist");
     println!("Formats : MP3 / MP4");
@@ -2742,6 +3316,11 @@ fn print_interactive_summary(config: &Config) {
         } else {
             "non"
         }
+    );
+    println!("Affichage : {}", config.log_mode.label());
+    println!(
+        "Ouvrir le dossier : {}",
+        if config.open_output { "oui" } else { "non" }
     );
     println!();
     println!("Paramètres résolus");
@@ -2867,6 +3446,9 @@ fn interactive_config_with<S: PromptSource>(
         )?;
     }
 
+    let verbose_logs = prompt_yes_no(source, "Afficher les logs détaillés ? [o/N] :\n> ", false)?;
+    let open_output = prompt_yes_no(source, "Ouvrir le dossier à la fin ? [O/n] :\n> ", true)?;
+
     let requested = RequestedPerformance {
         profile,
         jobs,
@@ -2882,6 +3464,14 @@ fn interactive_config_with<S: PromptSource>(
         audio_quality,
         video_quality,
         use_system_certs,
+        log_mode: if verbose_logs {
+            LogMode::Verbose
+        } else {
+            LogMode::Compact
+        },
+        open_output,
+        no_color: false,
+        is_interactive: true,
         requested,
         resolved,
         tools: None,
@@ -2900,20 +3490,42 @@ fn interactive_config_with<S: PromptSource>(
 
 fn run_download(config: Config) -> Result<(), String> {
     let mut config = finalize_config(config, effective_logical_cpus(logical_cpu_count()));
-    let tools = resolve_external_tools()?;
+    let mut tools = resolve_external_tools()?;
     check_tool(&tools.yt_dlp, "--version")?;
     check_tool(&tools.ffmpeg, "-version")?;
-    let deno_version = check_deno(&tools.deno)?;
+    let deno_status = tools.deno.as_ref().map(check_deno);
+    let mut deno_error = None;
+    let deno_version = match deno_status {
+        Some(Ok(version)) => Some(version),
+        Some(Err(error)) => {
+            tools.deno = None;
+            deno_error = Some(error);
+            None
+        }
+        None => None,
+    };
     print_external_tools(&tools);
-    println!(
-        "Deno runtime validated: {}.{}.{} (minimum {}.{}.{})",
-        deno_version.0,
-        deno_version.1,
-        deno_version.2,
-        MIN_DENO_VERSION.0,
-        MIN_DENO_VERSION.1,
-        MIN_DENO_VERSION.2
-    );
+    if let Some(deno_version) = deno_version {
+        let deno = tools.deno.as_ref().expect("validated Deno must be present");
+        println!(
+            "Runtime JavaScript : Deno {}.{}.{} (source: {}, path: {})",
+            deno_version.0,
+            deno_version.1,
+            deno_version.2,
+            tool_source_label(deno.source),
+            deno.path.display()
+        );
+    } else {
+        println!("Runtime JavaScript : non détecté");
+        eprintln!(
+            "Avertissement : l’extraction YouTube peut être moins fiable et certains formats peuvent manquer."
+        );
+        if config.log_mode == LogMode::Verbose {
+            if let Some(error) = deno_error {
+                eprintln!("Détail Deno : {error}");
+            }
+        }
+    }
     config.tools = Some(tools);
 
     if config.use_system_certs {
@@ -2939,34 +3551,128 @@ fn run_download(config: Config) -> Result<(), String> {
         max_attempts(config.retries())
     );
     print_performance_configuration(&config.resolved);
+    println!("affichage: {}", config.log_mode.label());
 
     fs::create_dir_all(&config.output_dir)
         .map_err(|error| format!("cannot create {}: {error}", config.output_dir.display()))?;
     fs::create_dir_all(config.tmp_dir())
         .map_err(|error| format!("cannot create {}: {error}", config.tmp_dir().display()))?;
 
-    match probe_playlist(
+    let mut output_folder = config.output_dir.clone();
+    let download_result = match probe_playlist(
         &config.url,
         config.use_system_certs,
         config.retries(),
         config.tools()?,
     )? {
-        Some(playlist) => process_playlist(&config.url, &playlist, &config),
+        Some(playlist) => match process_playlist(&config.url, &playlist, &config) {
+            Ok((folder, None)) => {
+                output_folder = folder;
+                Ok(())
+            }
+            Ok((folder, Some(error))) => {
+                output_folder = folder;
+                Err(error)
+            }
+            Err(error) => Err(error),
+        },
         None => {
             println!("detected single video URL");
-            let result = process_video(&config.url, &config.output_dir, None, &config)?;
-            match &result.status {
-                ProcessStatus::Downloaded(path) => {
-                    println!("downloaded: {}", path.display());
+            let ui_options = build_ui_render_options(config.log_mode, config.no_color);
+            let (ui_tx, ui_rx) = mpsc::channel::<UiEvent>();
+            let ui_thread = spawn_ui_thread(1, ui_options, ui_rx);
+            let ui = ItemUiContext {
+                index: 1,
+                total: 1,
+                tx: ui_tx,
+                log_mode: config.log_mode,
+            };
+            let wall_start = Instant::now();
+            let result = process_video(&config.url, &config.output_dir, None, &config, Some(&ui));
+            if let Err(error) = &result {
+                emit_ui(
+                    &ui,
+                    UiEvent::Failed {
+                        index: ui.index,
+                        error: error.clone(),
+                    },
+                );
+            }
+            drop(ui);
+            let _ = ui_thread.join();
+
+            match result {
+                Ok(process) => {
+                    let (downloaded, skipped, failed, failures) = match &process.status {
+                        ProcessStatus::Downloaded(path) => {
+                            if config.log_mode == LogMode::Verbose {
+                                println!("downloaded: {}", path.display());
+                                println!(
+                                    "{}",
+                                    format_process_timing_lines(config.format, &process)
+                                );
+                            }
+                            (1, 0, 0, Vec::new())
+                        }
+                        ProcessStatus::Skipped(path) => {
+                            if config.log_mode == LogMode::Verbose {
+                                println!("skipped: {}", path.display());
+                                println!(
+                                    "{}",
+                                    format_process_timing_lines(config.format, &process)
+                                );
+                            }
+                            (0, 1, 0, Vec::new())
+                        }
+                    };
+                    println!();
+                    println!(
+                        "{}",
+                        format_final_summary(
+                            downloaded,
+                            skipped,
+                            failed,
+                            1,
+                            &config.output_dir,
+                            &format_duration_secs(wall_start.elapsed()),
+                            &failures,
+                        )
+                    );
+                    output_folder = config.output_dir.clone();
+                    Ok(())
                 }
-                ProcessStatus::Skipped(path) => {
-                    println!("skipped: {}", path.display());
+                Err(error) => {
+                    println!();
+                    println!(
+                        "{}",
+                        format_final_summary(
+                            0,
+                            0,
+                            1,
+                            1,
+                            &config.output_dir,
+                            &format_duration_secs(wall_start.elapsed()),
+                            &[(1usize, error.clone())],
+                        )
+                    );
+                    Err(error)
                 }
             }
-            println!("{}", format_process_timing_lines(config.format, &result));
-            Ok(())
+        }
+    };
+
+    if config.open_output {
+        if let Err(error) = open_output_directory(&output_folder) {
+            eprintln!("warning: impossible d’ouvrir le dossier : {error}");
         }
     }
+
+    if config.is_interactive {
+        println!();
+        let _ = prompt_line("Appuyez sur Entrée pour quitter…");
+    }
+
+    download_result
 }
 
 fn main() -> Result<(), String> {
@@ -3243,6 +3949,7 @@ mod tests {
         let metadata = VideoMetadata {
             id: "abc".into(),
             title: "Song".into(),
+            duration_seconds: None,
         };
         let mp3 = run_config(&["--format", "mp3", "--quality", "320k", "https://x"]);
         let mp4 = run_config(&["--format", "mp4", "--quality", "1080p", "https://x"]);
@@ -3289,6 +3996,7 @@ mod tests {
         let metadata = VideoMetadata {
             id: "Mt6DSkL18Lo".into(),
             title: "Marcus King - Sucker Lyrics".into(),
+            duration_seconds: None,
         };
         let config = run_config(&[
             "--format",
@@ -3308,6 +4016,7 @@ mod tests {
         let metadata = VideoMetadata {
             id: "Mt6DSkL18Lo".into(),
             title: "Marcus King - Sucker Lyrics".into(),
+            duration_seconds: None,
         };
         let config = run_config(&[
             "--format",
@@ -3327,6 +4036,7 @@ mod tests {
         let metadata = VideoMetadata {
             id: "Mt6DSkL18Lo".into(),
             title: "Marcus King - Sucker Lyrics".into(),
+            duration_seconds: None,
         };
         let config = run_config(&[
             "--format",
@@ -3346,6 +4056,7 @@ mod tests {
         let metadata = VideoMetadata {
             id: "abc123".into(),
             title: "Demo".into(),
+            duration_seconds: None,
         };
         let config = run_config(&[
             "--format",
@@ -3365,6 +4076,7 @@ mod tests {
         let metadata = VideoMetadata {
             id: "vid1".into(),
             title: "Track One".into(),
+            duration_seconds: None,
         };
         let config = run_config(&[
             "--format",
@@ -3384,6 +4096,7 @@ mod tests {
         let metadata = VideoMetadata {
             id: "id".into(),
             title: "Song".into(),
+            duration_seconds: None,
         };
         let q192 = run_config(&["--format", "mp3", "--quality", "192k", "https://x"]);
         let q320 = run_config(&["--format", "mp3", "--quality", "320k", "https://x"]);
@@ -3399,6 +4112,7 @@ mod tests {
         let metadata = VideoMetadata {
             id: "id".into(),
             title: "Song".into(),
+            duration_seconds: None,
         };
         let p720 = run_config(&["--format", "mp4", "--quality", "720p", "https://x"]);
         let p1080 = run_config(&["--format", "mp4", "--quality", "1080p", "https://x"]);
@@ -3412,6 +4126,7 @@ mod tests {
         let metadata = VideoMetadata {
             id: "id".into(),
             title: "Song".into(),
+            duration_seconds: None,
         };
         let mp3 = run_config(&["--format", "mp3", "--quality", "320k", "https://x"]);
         let mp4 = run_config(&["--format", "mp4", "--quality", "1080p", "https://x"]);
@@ -3426,6 +4141,7 @@ mod tests {
         let metadata = VideoMetadata {
             id: "id".into(),
             title: "Song".into(),
+            duration_seconds: None,
         };
         let config = run_config(&["--format", "mp3", "--quality", "256k", "https://x"]);
         let name = final_filename(&metadata, None, &config);
@@ -3438,6 +4154,7 @@ mod tests {
         let metadata = VideoMetadata {
             id: "uid".into(),
             title: "Été déjà: 日本語?".into(),
+            duration_seconds: None,
         };
         let config = run_config(&["--format", "mp4", "--quality", "720p", "https://x"]);
         assert_eq!(
@@ -3512,6 +4229,7 @@ mod tests {
             "unit",
             3,
             |delay| sleeps.push(delay),
+            false,
             |_| {
                 calls += 1;
                 Ok(42)
@@ -3530,6 +4248,7 @@ mod tests {
             "unit",
             3,
             |delay| sleeps.push(delay),
+            false,
             |_| {
                 calls += 1;
                 if calls == 1 {
@@ -3552,6 +4271,7 @@ mod tests {
             "unit",
             2,
             |delay| sleeps.push(delay),
+            false,
             |_| {
                 calls += 1;
                 Err(format!("boom {calls}"))
@@ -3572,6 +4292,7 @@ mod tests {
             "unit",
             0,
             |delay| sleeps.push(delay),
+            false,
             |_| {
                 calls += 1;
                 Err("fail".into())
@@ -4447,6 +5168,8 @@ mod tests {
             "",  // auto
             "n", // no advanced
             "o", // system certs yes
+            "",  // compact logs (default N)
+            "",  // open output (default O)
             "",  // launch yes (default)
         ]);
         let outcome = interactive_config_with(&mut prompt, 8).expect("session");
@@ -4462,6 +5185,9 @@ mod tests {
                 assert_eq!(config.concurrent_fragments(), 4);
                 assert_eq!(config.ffmpeg_threads(), 1);
                 assert_eq!(config.retries(), 3);
+                assert_eq!(config.log_mode, LogMode::Compact);
+                assert!(config.open_output);
+                assert!(config.is_interactive);
             }
             InteractiveOutcome::Cancelled => panic!("expected launch"),
         }
@@ -4481,6 +5207,8 @@ mod tests {
             "1",   // ffmpeg threads
             "2",   // retries
             "n",   // certs
+            "",    // compact logs
+            "",    // open output default yes
             "y",   // launch
         ]);
         let outcome = interactive_config_with(&mut prompt, 8).expect("session");
@@ -4510,6 +5238,8 @@ mod tests {
             "1",
             "n",
             "n",
+            "",    // compact logs
+            "n",   // do not open
             "non", // cancel launch
         ]);
         let outcome = interactive_config_with(&mut prompt, 8).expect("session");
@@ -4586,6 +5316,14 @@ mod tests {
         assert_eq!(tools.ffmpeg.path, PathBuf::from("ffmpeg"));
         assert_eq!(tools.ffmpeg.source, ToolSource::Path);
         assert!(tools.ffprobe.is_none());
+        assert_eq!(
+            tools.deno.as_ref().map(|tool| tool.path.as_path()),
+            Some(Path::new("deno"))
+        );
+        assert_eq!(
+            tools.deno.as_ref().map(|tool| tool.source),
+            Some(ToolSource::Path)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4598,15 +5336,22 @@ mod tests {
         let yt = dir.join("yt-dlp.exe");
         let ff = dir.join("ffmpeg.exe");
         let fp = dir.join("ffprobe.exe");
+        let deno = dir.join("deno.exe");
         fs::write(&yt, b"fake").unwrap();
         fs::write(&ff, b"fake").unwrap();
         fs::write(&fp, b"fake").unwrap();
+        fs::write(&deno, b"fake").unwrap();
         let tools = resolve_external_tools_for_os(&dir, TargetOs::Windows).unwrap();
         assert_eq!(tools.yt_dlp.path, yt);
         assert_eq!(tools.yt_dlp.source, ToolSource::Portable);
         assert_eq!(tools.ffmpeg.path, ff);
         assert_eq!(tools.ffmpeg.source, ToolSource::Portable);
         assert_eq!(tools.ffprobe.as_ref().map(|t| t.path.clone()), Some(fp));
+        assert_eq!(tools.deno.as_ref().map(|t| t.path.clone()), Some(deno));
+        assert_eq!(
+            tools.deno.as_ref().map(|t| t.source),
+            Some(ToolSource::Portable)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4759,10 +5504,10 @@ mod tests {
                 source: ToolSource::Portable,
             },
             ffprobe: None,
-            deno: ResolvedTool {
+            deno: Some(ResolvedTool {
                 path: PathBuf::from("/opt/portable/deno"),
                 source: ToolSource::Portable,
-            },
+            }),
         };
         let with_certs = yt_dlp_command(&tools, true);
         assert_eq!(with_certs.get_program(), Path::new("/opt/portable/yt-dlp"));
@@ -4774,6 +5519,34 @@ mod tests {
         let without = yt_dlp_command(&tools, false);
         let args_without: Vec<&std::ffi::OsStr> = without.get_args().collect();
         assert!(!args_without.iter().any(|a| *a == "no-certifi"));
+
+        let tools_without_deno = ExternalTools {
+            deno: None,
+            ..tools
+        };
+        let no_deno = yt_dlp_command(&tools_without_deno, false);
+        let no_deno_args: Vec<&std::ffi::OsStr> = no_deno.get_args().collect();
+        assert!(!no_deno_args.iter().any(|a| *a == "--js-runtimes"));
+    }
+
+    #[test]
+    fn portable_scripts_and_docs_require_packaged_deno() {
+        let windows = include_str!("../scripts/build-portable.ps1");
+        let linux = include_str!("../scripts/build-portable-linux.sh");
+        let macos = include_str!("../scripts/build-portable-macos.sh");
+        let release = include_str!("../.github/workflows/release.yml");
+        let readme = include_str!("../README.md");
+
+        assert!(windows.contains("[switch]$FetchDeno"));
+        assert!(windows.contains("deno-x86_64-pc-windows-msvc.zip"));
+        assert!(windows.contains("Deno archive SHA-256 mismatch"));
+        assert!(linux.contains("assert_elf_arch \"$deno\" \"deno\""));
+        assert!(macos.contains("assert_mach_arch \"$deno\" \"deno\" 0"));
+        assert!(release.contains("deno-x86_64-unknown-linux-gnu.zip"));
+        assert!(release.contains("deno-x86_64-apple-darwin.zip"));
+        assert!(release.contains("deno-aarch64-apple-darwin.zip"));
+        assert!(readme.contains("A Cargo-built binary can run without Deno"));
+        assert!(readme.contains("Compact progress UI by default"));
     }
 
     #[test]
@@ -4809,10 +5582,10 @@ mod tests {
                 source: ToolSource::Portable,
             },
             ffprobe: None,
-            deno: ResolvedTool {
+            deno: Some(ResolvedTool {
                 path: PathBuf::from("C:/portable/deno.exe"),
                 source: ToolSource::Portable,
-            },
+            }),
         };
         let yt = yt_dlp_command(&tools, false);
         assert_eq!(yt.get_program(), Path::new("C:/portable/yt-dlp.exe"));
@@ -4829,10 +5602,10 @@ mod tests {
                 source: ToolSource::Path,
             },
             ffprobe: None,
-            deno: ResolvedTool {
+            deno: Some(ResolvedTool {
                 path: PathBuf::from("/opt/bin/deno"),
                 source: ToolSource::Path,
-            },
+            }),
         };
         assert_eq!(
             yt_dlp_command(&unix_tools, false).get_program(),
@@ -4865,5 +5638,296 @@ mod tests {
     fn deno_minimum_version_matches_yt_dlp_requirement() {
         assert!((2, 2, 9) < MIN_DENO_VERSION);
         assert!((2, 3, 0) >= MIN_DENO_VERSION);
+    }
+
+    #[test]
+    fn parse_logs_compact_and_verbose() {
+        assert_eq!(LogMode::parse("compact").unwrap(), LogMode::Compact);
+        assert_eq!(LogMode::parse("VERBOSE").unwrap(), LogMode::Verbose);
+        assert!(LogMode::parse("debug").is_err());
+    }
+
+    #[test]
+    fn parse_verbose_alias_sets_verbose_logs() {
+        let config = run_config(&["--verbose", "https://example.com/v"]);
+        assert_eq!(config.log_mode, LogMode::Verbose);
+        assert!(!config.open_output);
+        assert!(!config.is_interactive);
+    }
+
+    #[test]
+    fn parse_logs_option_and_invalid_value() {
+        let config = run_config(&["--logs", "compact", "https://example.com/v"]);
+        assert_eq!(config.log_mode, LogMode::Compact);
+        let err = parse_args(&args(&["--logs", "noisy", "https://example.com/v"]))
+            .expect_err("invalid logs");
+        assert!(err.contains("invalid --logs value"));
+    }
+
+    #[test]
+    fn parse_no_color_and_open_output_flags() {
+        let config = run_config(&["--no-color", "--open-output", "https://example.com/v"]);
+        assert!(config.no_color);
+        assert!(config.open_output);
+        let closed = run_config(&["--open-output", "--no-open-output", "https://example.com/v"]);
+        assert!(!closed.open_output);
+    }
+
+    #[test]
+    fn colors_disabled_when_no_color_flag_or_not_tty() {
+        assert!(!ui::colors_enabled(true, true));
+        assert!(!ui::colors_enabled(false, false));
+        assert!(!ui::colors_allowed(false, true, true));
+        assert!(ui::colors_allowed(false, true, false));
+        assert!(!ui::colors_allowed(true, true, false));
+    }
+
+    #[test]
+    fn render_progress_bar_bounds_and_ascii() {
+        assert_eq!(ui::render_progress_bar(0, 10, 10, true), "----------");
+        assert_eq!(ui::render_progress_bar(5, 10, 10, true), "#####-----");
+        assert_eq!(ui::render_progress_bar(10, 10, 10, true), "##########");
+        assert_eq!(ui::render_progress_bar(1, 0, 8, true), "--------");
+        let unicode = ui::render_progress_bar(1, 2, 4, false);
+        assert!(unicode.contains('█') || unicode.contains('░'));
+        assert_eq!(unicode.chars().count(), 4);
+    }
+
+    #[test]
+    fn parse_pf_progress_line_accepts_valid_and_rejects_noise() {
+        let parsed = ui::parse_pf_progress_line("PF_PROGRESS|12.5%|1.2MiB/s|00:10|1.00MiB|8.00MiB")
+            .expect("progress");
+        assert_eq!(parsed.percent, Some(12.5));
+        assert_eq!(parsed.speed.as_deref(), Some("1.2MiB/s"));
+        assert_eq!(parsed.eta.as_deref(), Some("00:10"));
+        assert_eq!(parsed.downloaded.as_deref(), Some("1.00MiB"));
+        assert_eq!(parsed.total.as_deref(), Some("8.00MiB"));
+
+        let na = ui::parse_pf_progress_line("PF_PROGRESS|NA|N/A|NA|NA|NA").expect("na");
+        assert!(na.percent.is_none());
+        assert!(na.speed.is_none());
+        assert!(ui::parse_pf_progress_line("download 12%").is_none());
+    }
+
+    #[test]
+    fn parse_ffmpeg_progress_fields() {
+        assert_eq!(
+            ui::parse_ffmpeg_out_time_ms("out_time_ms=1500000"),
+            Some(1.5)
+        );
+        assert_eq!(
+            ui::parse_ffmpeg_speed("speed=1.25x").as_deref(),
+            Some("1.25x")
+        );
+        assert!(ui::parse_ffmpeg_progress_end("progress=end"));
+        assert!(!ui::parse_ffmpeg_progress_end("progress=continue"));
+    }
+
+    #[test]
+    fn conversion_percent_with_and_without_duration() {
+        assert_eq!(ui::conversion_percent(30.0, Some(60.0)), Some(50.0));
+        assert_eq!(ui::conversion_percent(90.0, Some(60.0)), Some(100.0));
+        assert!(ui::conversion_percent(12.0, None).is_none());
+        assert!(ui::conversion_percent(12.0, Some(0.0)).is_none());
+    }
+
+    #[test]
+    fn progress_state_aggregates_and_sorts_failures() {
+        let mut state = ProgressState::new(3);
+        state.apply(&UiEvent::Started {
+            index: 1,
+            total: 3,
+            title: "a".into(),
+        });
+        state.apply(&UiEvent::Downloaded {
+            index: 1,
+            path: PathBuf::from("a.mp3"),
+        });
+        state.apply(&UiEvent::Skipped {
+            index: 2,
+            path: PathBuf::from("b.mp3"),
+        });
+        state.apply(&UiEvent::Failed {
+            index: 3,
+            error: "boom".into(),
+        });
+        assert_eq!(state.downloaded, 1);
+        assert_eq!(state.skipped, 1);
+        assert_eq!(state.failed, 1);
+        assert_eq!(state.completed(), 3);
+        assert!((state.percent() - 100.0).abs() < f64::EPSILON);
+        assert_eq!(state.failures, vec![(3, "boom".into())]);
+
+        let mut empty = ProgressState::new(0);
+        assert_eq!(empty.percent(), 0.0);
+        empty.apply(&UiEvent::Failed {
+            index: 2,
+            error: "later".into(),
+        });
+        empty.apply(&UiEvent::Failed {
+            index: 1,
+            error: "first".into(),
+        });
+        assert_eq!(
+            empty.failures,
+            vec![(1, "first".into()), (2, "later".into())]
+        );
+    }
+
+    #[test]
+    fn open_output_command_builders_per_os_and_spaces() {
+        let path = Path::new(r"C:\My Music\Playlist Forge");
+        let (win_prog, win_args) =
+            open_output_command_for(TargetOs::Windows, path).expect("windows");
+        assert_eq!(win_prog, "explorer.exe");
+        assert_eq!(win_args, vec![path.to_string_lossy().to_string()]);
+
+        let (mac_prog, mac_args) =
+            open_output_command_for(TargetOs::MacOs, Path::new("/tmp/out dir")).expect("mac");
+        assert_eq!(mac_prog, "open");
+        assert_eq!(mac_args, vec!["/tmp/out dir".to_string()]);
+
+        let (linux_prog, linux_args) =
+            open_output_command_for(TargetOs::Linux, Path::new("/home/me/out")).expect("linux");
+        assert_eq!(linux_prog, "xdg-open");
+        assert_eq!(linux_args, vec!["/home/me/out".to_string()]);
+
+        assert!(open_output_command_for(TargetOs::Other, Path::new("/x")).is_err());
+    }
+
+    #[test]
+    fn open_output_directory_missing_path_is_error_only() {
+        let missing = Path::new("definitely-missing-output-folder-xyz");
+        let err = open_output_directory(missing).expect_err("missing");
+        assert!(err.contains("does not exist"));
+    }
+
+    #[test]
+    fn interactive_logs_and_open_defaults() {
+        let mut prompt_yes = ScriptedPrompt::new(&[
+            "https://example.com/v",
+            "",
+            "",
+            "",
+            "",
+            "n",
+            "n",
+            "oui", // verbose logs
+            "",    // open default yes
+            "",    // launch
+        ]);
+        let InteractiveOutcome::Launch(verbose) =
+            interactive_config_with(&mut prompt_yes, 4).expect("ok")
+        else {
+            panic!("expected launch");
+        };
+        assert_eq!(verbose.log_mode, LogMode::Verbose);
+        assert!(verbose.open_output);
+
+        let mut prompt_no = ScriptedPrompt::new(&[
+            "https://example.com/v",
+            "",
+            "",
+            "",
+            "",
+            "n",
+            "n",
+            "",  // compact
+            "n", // no open
+            "",
+        ]);
+        let InteractiveOutcome::Launch(compact) =
+            interactive_config_with(&mut prompt_no, 4).expect("ok")
+        else {
+            panic!("expected launch");
+        };
+        assert_eq!(compact.log_mode, LogMode::Compact);
+        assert!(!compact.open_output);
+    }
+
+    #[test]
+    fn compact_download_args_include_progress_template() {
+        let audio = audio_download_yt_dlp_args_compact("t.%(ext)s", "https://x", 2);
+        assert!(audio.iter().any(|arg| arg == "--newline"));
+        assert!(audio.iter().any(|arg| arg == "--progress"));
+        assert!(audio.iter().any(|arg| arg.contains("PF_PROGRESS|")));
+        assert!(args_include_concurrent_fragments(&audio));
+
+        let video = mp4_download_yt_dlp_args_compact(
+            "bestvideo+bestaudio/best",
+            "t.%(ext)s",
+            "https://x",
+            3,
+        );
+        assert!(video.iter().any(|arg| arg.contains("PF_PROGRESS|")));
+    }
+
+    #[test]
+    fn ffmpeg_compact_args_include_progress_pipe() {
+        let args = ffmpeg_mp3_args_compact("in.webm", "out.mp3", "320k", 2);
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-progress" && w[1] == "pipe:1"));
+        assert!(args.iter().any(|arg| arg == "-nostats"));
+        let verbose = ffmpeg_mp3_args("in.webm", "out.mp3", "320k", 2);
+        assert!(!verbose.iter().any(|arg| arg == "-progress"));
+    }
+
+    #[test]
+    fn video_metadata_args_include_duration_and_parser() {
+        let args = video_metadata_yt_dlp_args("https://x");
+        assert!(args.iter().any(|arg| arg.contains("%(duration)s")));
+        let meta = parse_video_metadata_line("id1\tTitle\t125.5").unwrap();
+        assert_eq!(meta.duration_seconds, Some(125.5));
+        let na = parse_video_metadata_line("id1\tTitle\tNA").unwrap();
+        assert!(na.duration_seconds.is_none());
+        let empty = parse_video_metadata_line("id1\tTitle\t").unwrap();
+        assert!(empty.duration_seconds.is_none());
+    }
+
+    #[test]
+    fn log_buffer_is_bounded() {
+        let mut buffer = std::collections::VecDeque::new();
+        for i in 0..(LOG_BUFFER_CAPACITY + 25) {
+            ui::push_log_line(&mut buffer, &format!("ERROR line {i}"));
+        }
+        assert_eq!(buffer.len(), LOG_BUFFER_CAPACITY);
+        assert!(buffer.front().unwrap().contains("ERROR line 25"));
+        ui::push_log_line(&mut buffer, "info only");
+        assert_eq!(buffer.len(), LOG_BUFFER_CAPACITY);
+    }
+
+    #[test]
+    fn help_documents_new_console_flags() {
+        assert!(HELP.contains("--logs"));
+        assert!(HELP.contains("--verbose"));
+        assert!(HELP.contains("--no-color"));
+        assert!(HELP.contains("--open-output"));
+        assert!(HELP.contains("PlaylistForge"));
+    }
+
+    #[test]
+    fn ui_render_options_respect_no_color() {
+        let options = build_ui_render_options(LogMode::Compact, true);
+        assert!(!options.color);
+        assert!(options.ascii);
+    }
+
+    #[test]
+    fn final_summary_lists_sorted_failures() {
+        let text = format_final_summary(
+            1,
+            0,
+            2,
+            3,
+            Path::new("downloads/out"),
+            "12.0",
+            &[(3, "c".into()), (1, "a".into())],
+        );
+        assert!(text.contains("Téléchargés"));
+        assert!(text.contains("downloads/out") || text.contains("downloads\\out"));
+        let first = text.find("- [1] a").expect("first");
+        let second = text.find("- [3] c").expect("second");
+        assert!(first < second);
     }
 }

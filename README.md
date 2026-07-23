@@ -23,6 +23,8 @@ CUDA is not used or required. No NVIDIA GPU is needed. Downloads and conversions
 - `auto`, `safe`, `balanced`, and `fast` performance profiles with manual overrides.
 - Local yt-dlp, FFmpeg, and Deno discovery next to the application, followed by `PATH` lookup.
 - Interactive mode without arguments and CLI mode with arguments.
+- Compact progress UI by default, with `--verbose` / `--logs verbose` for complete subprocess logs.
+- TTY-aware rendering and optional output-folder opening with `--open-output`.
 
 Automatic configuration uses only the number of logical CPUs. It does not benchmark the network or disk and does not inspect the GPU. Limits are 1–8 jobs, 1–8 fragments per download, 1–16 FFmpeg threads, and 0–10 extra retries. Manual overrides take precedence over the selected profile.
 
@@ -40,7 +42,7 @@ A future successful CI job validates the build on that runner, not every possibl
 
 ## Getting started
 
-Portable packages include `yt-dlp`, `ffmpeg`, `ffprobe`, and a compatible Deno runtime. For source builds, keep these tools next to the executable or make them available through `PATH`.
+Official portable packages include `yt-dlp`, `ffmpeg`, `ffprobe`, and a compatible Deno runtime. Deno improves yt-dlp's handling of YouTube JavaScript challenges. A Cargo-built binary can run without Deno, but extraction may be less reliable and some formats may be unavailable.
 
 Windows interactive mode:
 
@@ -72,6 +74,9 @@ CLI example:
 - `--ffmpeg-threads 1..16` — MP3 encoding only
 - `--retries 0..10` — extra attempts after the first
 - `--use-system-certs` — use the system certificate store while keeping TLS verification enabled
+- `--logs compact|verbose` / `--verbose` — select the console presentation
+- `--no-color` — disable ANSI colors and live redraw
+- `--open-output` — open the output folder after the run
 - `--help`
 
 Typical output paths:
@@ -110,14 +115,15 @@ The scripts record tool versions and SHA-256 hashes. Linux packaging inspects `f
 
 ## Troubleshooting
 
-- **yt-dlp, FFmpeg, or Deno is missing:** place the tools next to PlaylistForge or add them to `PATH`. Deno 2.3.0 or newer is required for full YouTube support.
+- **yt-dlp or FFmpeg is missing:** place the tools next to PlaylistForge or add them to `PATH`; these two tools are required.
+- **Deno is missing:** PlaylistForge continues with a warning. Add Deno 2.3.0 or newer next to the executable or to `PATH` for more reliable YouTube extraction. Official packages already include it.
 - **SSL errors:** try `--use-system-certs` with a correctly configured local certificate store. TLS verification is never disabled.
 - **HTTP 403:** reduce the performance profile, job count, or fragment count, and update yt-dlp.
 - **Private or unavailable video:** yt-dlp must have the required access. PlaylistForge does not bypass restrictions.
 - **Existing files:** a non-empty file with the same video ID, format, and requested-quality label is skipped.
 - **macOS Gatekeeper:** use one-time approval for a trusted archive; never disable protection globally.
 - **Linux dependencies:** review the packaging job's `ldd` output.
-- **JavaScript runtime warnings:** official packages bundle Deno and pass its absolute path to yt-dlp. Source builds must provide Deno 2.3.0 or newer.
+- **JavaScript runtime warnings:** official packages bundle Deno and pass its absolute path to every network yt-dlp command. Source builds may provide Deno 2.3.0 or newer; otherwise PlaylistForge continues in reduced-reliability mode.
 
 ## Legal notice and licenses
 

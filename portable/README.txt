@@ -3,7 +3,8 @@ YouTube Playlist Downloader — portable package
 
 This folder contains the application and its external tools.
 Keep them together: the executable looks for yt-dlp and FFmpeg
-in the same directory before falling back to PATH.
+in the same directory before falling back to PATH. It also prefers the
+packaged Deno runtime for reliable YouTube JavaScript extraction.
 
 Main files (must stay in the same folder)
 -----------------------------------------

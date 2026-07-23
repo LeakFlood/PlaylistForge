@@ -107,6 +107,18 @@ validate_deno_version() {
   fi
 }
 
+assert_elf_arch() {
+  local path="$1"
+  local label="$2"
+  local info
+  info="$(file -b "$path")"
+  echo "file $label: $info"
+  if ! echo "$info" | grep -Eq 'ELF 64-bit.*(x86-64|x86_64)'; then
+    echo "ERROR: architecture mismatch for $label: expected Linux x86_64, got: $info" >&2
+    exit 1
+  fi
+}
+
 echo "==> cargo build --release"
 cargo build --release
 
@@ -120,6 +132,13 @@ yt_dlp="$(resolve_binary yt-dlp "$YT_DLP_PATH")"
 ffmpeg="$(resolve_binary ffmpeg "$FFMPEG_PATH")"
 ffprobe="$(resolve_binary ffprobe "$FFPROBE_PATH")"
 deno="$(resolve_binary deno "$DENO_PATH")"
+
+echo "==> Checking architectures"
+assert_elf_arch "$app_src" "app"
+assert_elf_arch "$yt_dlp" "yt-dlp"
+assert_elf_arch "$ffmpeg" "ffmpeg"
+assert_elf_arch "$ffprobe" "ffprobe"
+assert_elf_arch "$deno" "deno"
 
 dist_root="$REPO_ROOT/dist"
 out_dir="$dist_root/auto-download-${platform_label}"
