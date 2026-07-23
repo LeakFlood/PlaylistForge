@@ -21,6 +21,7 @@ const FALLBACK_LOGICAL_CPUS: usize = 4;
 const MAX_NETWORK_CONCURRENCY_SOFT: usize = 24;
 const MAX_NETWORK_CONCURRENCY_HARD: usize = 32;
 const STDERR_TRUNCATE_CHARS: usize = 800;
+const MIN_DENO_VERSION: (u32, u32, u32) = (2, 3, 0);
 static STEM_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 const HELP: &str = "\
@@ -100,8 +101,9 @@ Notes:
   parallel; wall time is measured around the full playlist run.
   Autoconfiguration is local and deterministic: no network speed test,
   disk benchmark, or GPU/CUDA detection.
-  In a portable package, yt-dlp and FFmpeg next to this binary are
-  preferred over PATH (yt-dlp.exe / ffmpeg.exe on Windows).
+  In a portable package, yt-dlp, FFmpeg, and Deno next to this binary are
+  preferred over PATH. Deno 2.3.0 or newer is required for YouTube's
+  JavaScript challenges and is passed explicitly to every yt-dlp command.
 
 Playlist exit status: non-zero if any entry failed after the full run.
 ";
@@ -209,6 +211,7 @@ enum ToolKind {
     YtDlp,
     Ffmpeg,
     Ffprobe,
+    Deno,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +225,7 @@ struct ExternalTools {
     yt_dlp: ResolvedTool,
     ffmpeg: ResolvedTool,
     ffprobe: Option<ResolvedTool>,
+    deno: ResolvedTool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -467,6 +471,10 @@ fn mp4_format_selector(quality: VideoQuality) -> &'static str {
 
 fn yt_dlp_command(tools: &ExternalTools, use_system_certs: bool) -> Command {
     let mut command = Command::new(&tools.yt_dlp.path);
+    command.args([
+        "--js-runtimes",
+        &format!("deno:{}", tools.deno.path.to_string_lossy()),
+    ]);
     if use_system_certs {
         command.args(["--compat-options", "no-certifi"]);
     }
@@ -514,9 +522,11 @@ fn executable_filename(os: TargetOs, tool: ToolKind) -> &'static str {
         (TargetOs::Windows, ToolKind::YtDlp) => "yt-dlp.exe",
         (TargetOs::Windows, ToolKind::Ffmpeg) => "ffmpeg.exe",
         (TargetOs::Windows, ToolKind::Ffprobe) => "ffprobe.exe",
+        (TargetOs::Windows, ToolKind::Deno) => "deno.exe",
         (_, ToolKind::YtDlp) => "yt-dlp",
         (_, ToolKind::Ffmpeg) => "ffmpeg",
         (_, ToolKind::Ffprobe) => "ffprobe",
+        (_, ToolKind::Deno) => "deno",
     }
 }
 
@@ -525,6 +535,7 @@ fn path_command_name(tool: ToolKind) -> &'static str {
         ToolKind::YtDlp => "yt-dlp",
         ToolKind::Ffmpeg => "ffmpeg",
         ToolKind::Ffprobe => "ffprobe",
+        ToolKind::Deno => "deno",
     }
 }
 
@@ -614,6 +625,7 @@ fn resolve_external_tools_for_os(
     let yt_name = executable_filename(os, ToolKind::YtDlp);
     let ffmpeg_name = executable_filename(os, ToolKind::Ffmpeg);
     let ffprobe_name = executable_filename(os, ToolKind::Ffprobe);
+    let deno_name = executable_filename(os, ToolKind::Deno);
     Ok(ExternalTools {
         yt_dlp: resolve_tool(executable_dir, yt_name, path_command_name(ToolKind::YtDlp))?,
         ffmpeg: resolve_tool(
@@ -622,6 +634,7 @@ fn resolve_external_tools_for_os(
             path_command_name(ToolKind::Ffmpeg),
         )?,
         ffprobe: resolve_optional_local_tool(executable_dir, ffprobe_name),
+        deno: resolve_tool(executable_dir, deno_name, path_command_name(ToolKind::Deno))?,
     })
 }
 
@@ -659,6 +672,11 @@ fn print_external_tools(tools: &ExternalTools) {
             tool_source_label(ffprobe.source)
         );
     }
+    println!(
+        "Deno: {} (source: {})",
+        tools.deno.path.display(),
+        tool_source_label(tools.deno.source)
+    );
 }
 
 fn max_attempts(retries: u32) -> u32 {
@@ -792,6 +810,66 @@ fn check_tool(tool: &ResolvedTool, version_arg: &str) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn parse_deno_version(stdout: &str) -> Result<(u32, u32, u32), String> {
+    let first_line = stdout
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .ok_or_else(|| "Deno returned an empty version response".to_string())?;
+    let raw = first_line
+        .strip_prefix("deno ")
+        .ok_or_else(|| format!("unexpected Deno version output: {first_line}"))?;
+    let core = raw.split_whitespace().next().unwrap_or(raw);
+    let mut parts = core.split('.');
+    let parse_part = |part: Option<&str>| -> Result<u32, String> {
+        part.ok_or_else(|| format!("incomplete Deno version: {core}"))?
+            .parse::<u32>()
+            .map_err(|_| format!("invalid Deno version: {core}"))
+    };
+    let version = (
+        parse_part(parts.next())?,
+        parse_part(parts.next())?,
+        parse_part(parts.next())?,
+    );
+    if parts.next().is_some() {
+        return Err(format!("invalid Deno version: {core}"));
+    }
+    Ok(version)
+}
+
+fn check_deno(tool: &ResolvedTool) -> Result<(u32, u32, u32), String> {
+    let output = Command::new(&tool.path)
+        .arg("--version")
+        .output()
+        .map_err(|error| {
+            format!(
+                "`{}` is missing or cannot be executed (source: {}). Details: {error}. \
+Install Deno >= 2.3.0 or use a PlaylistForge portable package.",
+                tool.path.display(),
+                tool_source_label(tool.source)
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "`{} --version` failed with exit status {}",
+            tool.path.display(),
+            status_code(output.status)
+        ));
+    }
+    let version = parse_deno_version(&String::from_utf8_lossy(&output.stdout))?;
+    if version < MIN_DENO_VERSION {
+        return Err(format!(
+            "Deno {}.{}.{} is too old; yt-dlp requires Deno >= {}.{}.{}",
+            version.0,
+            version.1,
+            version.2,
+            MIN_DENO_VERSION.0,
+            MIN_DENO_VERSION.1,
+            MIN_DENO_VERSION.2
+        ));
+    }
+    Ok(version)
 }
 
 fn status_code(status: std::process::ExitStatus) -> String {
@@ -2825,7 +2903,17 @@ fn run_download(config: Config) -> Result<(), String> {
     let tools = resolve_external_tools()?;
     check_tool(&tools.yt_dlp, "--version")?;
     check_tool(&tools.ffmpeg, "-version")?;
+    let deno_version = check_deno(&tools.deno)?;
     print_external_tools(&tools);
+    println!(
+        "Deno runtime validated: {}.{}.{} (minimum {}.{}.{})",
+        deno_version.0,
+        deno_version.1,
+        deno_version.2,
+        MIN_DENO_VERSION.0,
+        MIN_DENO_VERSION.1,
+        MIN_DENO_VERSION.2
+    );
     config.tools = Some(tools);
 
     if config.use_system_certs {
@@ -4671,12 +4759,18 @@ mod tests {
                 source: ToolSource::Portable,
             },
             ffprobe: None,
+            deno: ResolvedTool {
+                path: PathBuf::from("/opt/portable/deno"),
+                source: ToolSource::Portable,
+            },
         };
         let with_certs = yt_dlp_command(&tools, true);
         assert_eq!(with_certs.get_program(), Path::new("/opt/portable/yt-dlp"));
         let args: Vec<&std::ffi::OsStr> = with_certs.get_args().collect();
         assert!(args.iter().any(|a| *a == "--compat-options"));
         assert!(args.iter().any(|a| *a == "no-certifi"));
+        assert!(args.iter().any(|a| *a == "--js-runtimes"));
+        assert!(args.iter().any(|a| *a == "deno:/opt/portable/deno"));
         let without = yt_dlp_command(&tools, false);
         let args_without: Vec<&std::ffi::OsStr> = without.get_args().collect();
         assert!(!args_without.iter().any(|a| *a == "no-certifi"));
@@ -4715,6 +4809,10 @@ mod tests {
                 source: ToolSource::Portable,
             },
             ffprobe: None,
+            deno: ResolvedTool {
+                path: PathBuf::from("C:/portable/deno.exe"),
+                source: ToolSource::Portable,
+            },
         };
         let yt = yt_dlp_command(&tools, false);
         assert_eq!(yt.get_program(), Path::new("C:/portable/yt-dlp.exe"));
@@ -4731,6 +4829,10 @@ mod tests {
                 source: ToolSource::Path,
             },
             ffprobe: None,
+            deno: ResolvedTool {
+                path: PathBuf::from("/opt/bin/deno"),
+                source: ToolSource::Path,
+            },
         };
         assert_eq!(
             yt_dlp_command(&unix_tools, false).get_program(),
@@ -4740,5 +4842,28 @@ mod tests {
             ffmpeg_command(&unix_tools).get_program(),
             Path::new("/opt/bin/ffmpeg")
         );
+    }
+
+    #[test]
+    fn parses_supported_deno_versions() {
+        assert_eq!(
+            parse_deno_version("deno 2.3.0\nv8 13.5\n").unwrap(),
+            (2, 3, 0)
+        );
+        assert_eq!(parse_deno_version("deno 2.9.3\n").unwrap(), (2, 9, 3));
+    }
+
+    #[test]
+    fn rejects_invalid_deno_version_output() {
+        assert!(parse_deno_version("").is_err());
+        assert!(parse_deno_version("node 24.0.0").is_err());
+        assert!(parse_deno_version("deno 2.3").is_err());
+        assert!(parse_deno_version("deno nope").is_err());
+    }
+
+    #[test]
+    fn deno_minimum_version_matches_yt_dlp_requirement() {
+        assert!((2, 2, 9) < MIN_DENO_VERSION);
+        assert!((2, 3, 0) >= MIN_DENO_VERSION);
     }
 }

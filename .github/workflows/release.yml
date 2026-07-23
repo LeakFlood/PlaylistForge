@@ -16,6 +16,9 @@ env:
   FFMPEG_LINUX_ASSET: "ffmpeg-N-125519-g300cac3078-linux64-gpl.tar.xz"
   FFMPEG_WIN_SHA256: "d8e51551c89fa6b509bf8d627ab08c53beae3d25479d075bf88feeb8eb5e67dd"
   FFMPEG_LINUX_SHA256: "9508a682c9bc9544345550c93fbac42926ee727c918ee5f507cbc30f64548510"
+  DENO_VERSION: "v2.9.3"
+  DENO_WINDOWS_SHA256: "60343461ac5fe3a31f4ef12667f2946bb852e20655c8610aeb7e751e87f7df3a"
+  DENO_LINUX_SHA256: "8101865641cbede56f08ad19c0a67a87df84bce127fee0d3e3e1f7467717ffa6"
 
 permissions:
   contents: read
@@ -59,6 +62,16 @@ jobs:
           Copy-Item $probe.FullName vendor/bin/ffprobe.exe -Force
           $lic = Get-ChildItem -Path vendor/ffmpeg/extract -Recurse -Filter LICENSE | Select-Object -First 1
           if ($lic) { Copy-Item $lic.FullName vendor/bin/LICENSE -Force }
+      - name: Download pinned Deno
+        shell: pwsh
+        run: |
+          $asset = "deno-x86_64-pc-windows-msvc.zip"
+          $url = "https://github.com/denoland/deno/releases/download/$env:DENO_VERSION/$asset"
+          Invoke-WebRequest $url -OutFile vendor/deno.zip
+          $actual = (Get-FileHash vendor/deno.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:DENO_WINDOWS_SHA256) { throw "Deno archive SHA-256 mismatch" }
+          Expand-Archive vendor/deno.zip -DestinationPath vendor/deno -Force
+          Copy-Item vendor/deno/deno.exe vendor/bin/deno.exe -Force
       - name: Build portable package
         shell: pwsh
         run: |
@@ -66,6 +79,7 @@ jobs:
             -YtDlpPath (Resolve-Path vendor/bin/yt-dlp.exe).Path `
             -FfmpegPath (Resolve-Path vendor/bin/ffmpeg.exe).Path `
             -FfprobePath (Resolve-Path vendor/bin/ffprobe.exe).Path `
+            -DenoPath (Resolve-Path vendor/bin/deno.exe).Path `
             -YtDlpVersion $env:YT_DLP_VERSION
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -107,13 +121,23 @@ jobs:
           lic="$(find vendor/ffmpeg -type f -name LICENSE | head -n1 || true)"
           if [ -n "$lic" ]; then cp "$lic" vendor/bin/LICENSE; fi
           chmod +x vendor/bin/ffmpeg vendor/bin/ffprobe
+      - name: Download pinned Deno
+        run: |
+          asset="deno-x86_64-unknown-linux-gnu.zip"
+          url="https://github.com/denoland/deno/releases/download/${DENO_VERSION}/${asset}"
+          curl -fsSL "$url" -o vendor/deno.zip
+          echo "${DENO_LINUX_SHA256}  vendor/deno.zip" | sha256sum -c -
+          unzip -q vendor/deno.zip -d vendor/deno
+          cp vendor/deno/deno vendor/bin/deno
+          chmod +x vendor/bin/deno
       - name: Build portable package
         run: |
           chmod +x scripts/build-portable-linux.sh
           ./scripts/build-portable-linux.sh \
             --yt-dlp "$PWD/vendor/bin/yt-dlp" \
             --ffmpeg "$PWD/vendor/bin/ffmpeg" \
-            --ffprobe "$PWD/vendor/bin/ffprobe"
+            --ffprobe "$PWD/vendor/bin/ffprobe" \
+            --deno "$PWD/vendor/bin/deno"
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -127,12 +151,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-13
+          - os: macos-15-intel
             arch: x86_64
             yt_asset: yt-dlp_macos
-          - os: macos-14
+            deno_asset: deno-x86_64-apple-darwin.zip
+            deno_sha256: cff2bce236fde0952aac62a5699464c46901b4eb1e61d0caffbb33d556e098c1
+          - os: macos-15
             arch: aarch64
             yt_asset: yt-dlp_macos
+            deno_asset: deno-aarch64-apple-darwin.zip
+            deno_sha256: 1b2972f7ceb6df28d9600eab18d423bebb9aa18db02f01d7eb37a5b501482203
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
@@ -160,13 +188,25 @@ jobs:
           chmod +x vendor/bin/yt-dlp
           echo "yt-dlp_macos checksum OK ($actual)"
           file vendor/bin/yt-dlp
+      - name: Download pinned Deno
+        run: |
+          asset="${{ matrix.deno_asset }}"
+          url="https://github.com/denoland/deno/releases/download/${DENO_VERSION}/${asset}"
+          curl -fsSL "$url" -o vendor/deno.zip
+          echo "${{ matrix.deno_sha256 }}  vendor/deno.zip" | shasum -a 256 -c -
+          unzip -q vendor/deno.zip -d vendor/deno
+          cp vendor/deno/deno vendor/bin/deno
+          chmod +x vendor/bin/deno
+          file vendor/bin/deno
+          vendor/bin/deno --version
       - name: Build portable package
         run: |
           chmod +x scripts/build-portable-macos.sh
           ./scripts/build-portable-macos.sh \
             --yt-dlp "$PWD/vendor/bin/yt-dlp" \
             --ffmpeg "$(which ffmpeg)" \
-            --ffprobe "$(which ffprobe)"
+            --ffprobe "$(which ffprobe)" \
+            --deno "$PWD/vendor/bin/deno"
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

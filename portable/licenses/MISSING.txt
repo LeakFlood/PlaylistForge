@@ -4,6 +4,7 @@ Checked at packaging-template time:
 
 - PROJECT: covered by the MIT License; packaging must include PROJECT-LICENSE.
 - yt-dlp: complete upstream Unlicense text included in yt-dlp.txt.
+- Deno: complete upstream MIT license included in DENO-LICENSE.
 - FFmpeg: full LICENSE should be added as FFMPEG-LICENSE by
   scripts/build-portable.ps1 when available beside the source binaries.
 

@@ -11,6 +11,7 @@ Main files (must stay in the same folder)
   yt-dlp[.exe]
   ffmpeg[.exe]
   ffprobe[.exe]
+  deno[.exe]
 
 Windows
 -------
@@ -25,7 +26,7 @@ Windows
 
 Linux
 -----
-  chmod +x auto_download_ytb_playlist yt-dlp ffmpeg ffprobe
+  chmod +x auto_download_ytb_playlist yt-dlp ffmpeg ffprobe deno
   ./auto_download_ytb_playlist
 
   CLI examples:
@@ -35,7 +36,7 @@ Linux
 
 macOS
 -----
-  chmod +x auto_download_ytb_playlist yt-dlp ffmpeg ffprobe
+  chmod +x auto_download_ytb_playlist yt-dlp ffmpeg ffprobe deno
   ./auto_download_ytb_playlist
 
   This package is not signed or notarized yet. Gatekeeper may block the
@@ -80,7 +81,7 @@ Prerequisites
   Windows x86_64, Linux x86_64, macOS Intel (x86_64), or Apple Silicon
   (aarch64), matching the package you downloaded.
   No separate Rust / Python / FFmpeg install is required as long as
-  yt-dlp, ffmpeg, and ffprobe remain next to the main binary.
+  yt-dlp, ffmpeg, ffprobe, and deno remain next to the main binary.
 
 Updating yt-dlp
 ---------------
@@ -96,7 +97,7 @@ Updating yt-dlp
 
 Basic diagnostics
 -----------------
-  1. Confirm yt-dlp, ffmpeg, and ffprobe are present here.
+  1. Confirm yt-dlp, ffmpeg, ffprobe, and deno are present here.
   2. Run: auto_download_ytb_playlist --help
   3. At startup, check the “External tools” block (source: portable).
   4. On SSL errors, retry with --use-system-certs.

@@ -6,6 +6,7 @@ Ce fichier source ne décrit aucun package binaire précis. Chaque script de pac
 Références épinglées dans le workflow de release :
 - yt-dlp 2026.07.04 ;
 - BtbN FFmpeg autobuild-2026-07-11-13-13 pour Windows/Linux.
+- Deno v2.9.3, avec un checksum d’archive épinglé par plateforme et architecture.
 
 Build FFmpeg local audité le 2026-07-23 :
 - version : 7.1 essentials_build-www.gyan.dev ;

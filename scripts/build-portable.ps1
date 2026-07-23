@@ -2,6 +2,7 @@ param(
     [string]$YtDlpPath = "",
     [string]$FfmpegPath = "",
     [string]$FfprobePath = "",
+    [string]$DenoPath = "",
     [string]$YtDlpVersion = "2026.07.04",
     [string]$ToolsSourceDir = "",
     [switch]$SkipZip,
@@ -136,6 +137,7 @@ Windows build from https://github.com/yt-dlp/yt-dlp/releases (often >10 MB).
 }
 $ffmpeg = Resolve-RequiredBinary -Name "ffmpeg.exe" -ExplicitPath $FfmpegPath -VendorRelative "vendor\bin\ffmpeg.exe" -ToolsDir $ToolsSourceDir
 $ffprobe = Resolve-RequiredBinary -Name "ffprobe.exe" -ExplicitPath $FfprobePath -VendorRelative "vendor\bin\ffprobe.exe" -ToolsDir $ToolsSourceDir
+$deno = Resolve-RequiredBinary -Name "deno.exe" -ExplicitPath $DenoPath -VendorRelative "vendor\bin\deno.exe" -ToolsDir $ToolsSourceDir
 
 $platformLabel = "windows-x86_64"
 $distRoot = Join-Path $RepoRoot "dist"
@@ -154,6 +156,7 @@ Copy-Item -LiteralPath $releaseExe -Destination (Join-Path $portableDir "auto_do
 Copy-Item -LiteralPath $ytDlp -Destination (Join-Path $portableDir "yt-dlp.exe") -Force
 Copy-Item -LiteralPath $ffmpeg -Destination (Join-Path $portableDir "ffmpeg.exe") -Force
 Copy-Item -LiteralPath $ffprobe -Destination (Join-Path $portableDir "ffprobe.exe") -Force
+Copy-Item -LiteralPath $deno -Destination (Join-Path $portableDir "deno.exe") -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "portable\README.txt") -Destination (Join-Path $portableDir "README.txt") -Force
 Copy-Item -Path (Join-Path $RepoRoot "portable\licenses\*") -Destination (Join-Path $portableDir "licenses") -Force
 Copy-Item -LiteralPath (Join-Path $RepoRoot "LICENSE") -Destination (Join-Path $portableDir "licenses\PROJECT-LICENSE") -Force
@@ -173,15 +176,25 @@ $packagedYt = Join-Path $portableDir "yt-dlp.exe"
 $packagedFf = Join-Path $portableDir "ffmpeg.exe"
 $packagedFp = Join-Path $portableDir "ffprobe.exe"
 $packagedApp = Join-Path $portableDir "auto_download_ytb_playlist.exe"
+$packagedDeno = Join-Path $portableDir "deno.exe"
 
 Write-Host "==> Verifying packaged binaries"
 & $packagedYt --version | Out-Host
 & $packagedFf -version | Select-Object -First 5 | Out-Host
 & $packagedFp -version | Select-Object -First 3 | Out-Host
+& $packagedDeno --version | Select-Object -First 1 | Out-Host
 
 $ytVersion = Get-ToolVersionLine -Exe $packagedYt -Arg "--version"
 $ffVersion = Get-ToolVersionLine -Exe $packagedFf -Arg "-version"
 $fpVersion = Get-ToolVersionLine -Exe $packagedFp -Arg "-version"
+$denoVersion = Get-ToolVersionLine -Exe $packagedDeno -Arg "--version"
+if ($denoVersion -notmatch '^deno\s+(\d+)\.(\d+)\.(\d+)') {
+    throw "Unable to parse packaged Deno version: $denoVersion"
+}
+$parsedDenoVersion = [version]::new([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
+if ($parsedDenoVersion -lt [version]'2.3.0') {
+    throw "Packaged Deno $parsedDenoVersion is too old; version 2.3.0 or newer is required"
+}
 $ffFull = & $packagedFf -version 2>&1 | Out-String
 $ffConfig = ($ffFull -split "`r?`n" | Where-Object { $_ -match "configuration:" } | Select-Object -First 1)
 if (-not $ffConfig) { $ffConfig = "(configuration line unavailable)" }
@@ -218,6 +231,13 @@ ffprobe
   source   : $ffprobe
   path     : ffprobe.exe
   SHA-256  : $(Get-FileSha256 $packagedFp)
+
+Deno
+  version  : $denoVersion
+  source   : $deno
+  path     : deno.exe
+  SHA-256  : $(Get-FileSha256 $packagedDeno)
+  license  : licenses/DENO-LICENSE (MIT)
 "@
 Set-Content -LiteralPath (Join-Path $portableDir "THIRD_PARTY_VERSIONS.txt") -Value $thirdParty -Encoding UTF8
 

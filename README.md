@@ -21,7 +21,7 @@ CUDA is not used or required. No NVIDIA GPU is needed. Downloads and conversions
 - Exact resume/skip behavior by video ID, output format, and requested quality.
 - Bounded retries, concurrent fragments, and a bounded playlist worker pool.
 - `auto`, `safe`, `balanced`, and `fast` performance profiles with manual overrides.
-- Local yt-dlp/FFmpeg discovery next to the application, followed by `PATH` lookup.
+- Local yt-dlp, FFmpeg, and Deno discovery next to the application, followed by `PATH` lookup.
 - Interactive mode without arguments and CLI mode with arguments.
 
 Automatic configuration uses only the number of logical CPUs. It does not benchmark the network or disk and does not inspect the GPU. Limits are 1–8 jobs, 1–8 fragments per download, 1–16 FFmpeg threads, and 0–10 extra retries. Manual overrides take precedence over the selected profile.
@@ -40,7 +40,7 @@ A future successful CI job validates the build on that runner, not every possibl
 
 ## Getting started
 
-Keep `yt-dlp`, `ffmpeg`, and `ffprobe` next to the portable executable, or make them available through `PATH`.
+Portable packages include `yt-dlp`, `ffmpeg`, `ffprobe`, and a compatible Deno runtime. For source builds, keep these tools next to the executable or make them available through `PATH`.
 
 Windows interactive mode:
 
@@ -51,7 +51,7 @@ Windows interactive mode:
 Linux and macOS interactive mode:
 
 ```bash
-chmod +x auto_download_ytb_playlist yt-dlp ffmpeg ffprobe
+chmod +x auto_download_ytb_playlist yt-dlp ffmpeg ffprobe deno
 ./auto_download_ytb_playlist
 ```
 
@@ -110,14 +110,14 @@ The scripts record tool versions and SHA-256 hashes. Linux packaging inspects `f
 
 ## Troubleshooting
 
-- **yt-dlp or FFmpeg is missing:** place the tools next to PlaylistForge or add them to `PATH`.
+- **yt-dlp, FFmpeg, or Deno is missing:** place the tools next to PlaylistForge or add them to `PATH`. Deno 2.3.0 or newer is required for full YouTube support.
 - **SSL errors:** try `--use-system-certs` with a correctly configured local certificate store. TLS verification is never disabled.
 - **HTTP 403:** reduce the performance profile, job count, or fragment count, and update yt-dlp.
 - **Private or unavailable video:** yt-dlp must have the required access. PlaylistForge does not bypass restrictions.
 - **Existing files:** a non-empty file with the same video ID, format, and requested-quality label is skipped.
 - **macOS Gatekeeper:** use one-time approval for a trusted archive; never disable protection globally.
 - **Linux dependencies:** review the packaging job's `ldd` output.
-- **JavaScript runtime:** no JavaScript runtime is bundled for yt-dlp; some extractors may require a separately supported runtime.
+- **JavaScript runtime warnings:** official packages bundle Deno and pass its absolute path to yt-dlp. Source builds must provide Deno 2.3.0 or newer.
 
 ## Legal notice and licenses
 

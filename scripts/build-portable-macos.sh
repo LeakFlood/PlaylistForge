@@ -12,6 +12,7 @@ cd "$REPO_ROOT"
 YT_DLP_PATH=""
 FFMPEG_PATH=""
 FFPROBE_PATH=""
+DENO_PATH=""
 TOOLS_DIR=""
 SKIP_ARCHIVE=0
 
@@ -23,7 +24,8 @@ Options:
   --yt-dlp PATH       Explicit yt-dlp binary
   --ffmpeg PATH       Explicit ffmpeg binary
   --ffprobe PATH      Explicit ffprobe binary
-  --tools-dir DIR     Look for yt-dlp/ffmpeg/ffprobe in DIR first
+  --deno PATH         Explicit Deno binary (>= 2.3.0)
+  --tools-dir DIR     Look for yt-dlp/ffmpeg/ffprobe/deno in DIR first
   --skip-archive      Do not create the .tar.gz
   -h, --help          Show this help
 EOF
@@ -34,6 +36,7 @@ while [[ $# -gt 0 ]]; do
     --yt-dlp) YT_DLP_PATH="${2:-}"; shift 2 ;;
     --ffmpeg) FFMPEG_PATH="${2:-}"; shift 2 ;;
     --ffprobe) FFPROBE_PATH="${2:-}"; shift 2 ;;
+    --deno) DENO_PATH="${2:-}"; shift 2 ;;
     --tools-dir) TOOLS_DIR="${2:-}"; shift 2 ;;
     --skip-archive) SKIP_ARCHIVE=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -84,6 +87,19 @@ sha256_file() {
   shasum -a 256 "$1" | awk '{print $1}'
 }
 
+validate_deno_version() {
+  local line version major minor patch
+  line="$("$1" --version | head -n 1)"
+  version="${line#deno }"
+  version="${version%% *}"
+  IFS=. read -r major minor patch <<< "$version"
+  if [[ ! "$major" =~ ^[0-9]+$ || ! "$minor" =~ ^[0-9]+$ || ! "$patch" =~ ^[0-9]+$ ]] ||
+     (( major < 2 || (major == 2 && minor < 3) )); then
+    echo "ERROR: Deno >= 2.3.0 required, got: $line" >&2
+    exit 1
+  fi
+}
+
 expect_arch_token() {
   case "$arch" in
     x86_64) echo "x86_64" ;;
@@ -126,6 +142,7 @@ fi
 yt_dlp="$(resolve_binary yt-dlp "$YT_DLP_PATH")"
 ffmpeg="$(resolve_binary ffmpeg "$FFMPEG_PATH")"
 ffprobe="$(resolve_binary ffprobe "$FFPROBE_PATH")"
+deno="$(resolve_binary deno "$DENO_PATH")"
 
 echo "==> Checking architectures (no mixing of native binaries)"
 assert_mach_arch "$app_src" "app" 0
@@ -133,6 +150,7 @@ assert_mach_arch "$app_src" "app" 0
 assert_mach_arch "$yt_dlp" "yt-dlp" 1
 assert_mach_arch "$ffmpeg" "ffmpeg" 0
 assert_mach_arch "$ffprobe" "ffprobe" 0
+assert_mach_arch "$deno" "deno" 0
 
 dist_root="$REPO_ROOT/dist"
 out_dir="$dist_root/auto-download-${platform_label}"
@@ -143,6 +161,7 @@ cp "$app_src" "$out_dir/auto_download_ytb_playlist"
 cp "$yt_dlp" "$out_dir/yt-dlp"
 cp "$ffmpeg" "$out_dir/ffmpeg"
 cp "$ffprobe" "$out_dir/ffprobe"
+cp "$deno" "$out_dir/deno"
 cp "$REPO_ROOT/portable/README.txt" "$out_dir/README.txt"
 cp -r "$REPO_ROOT/portable/licenses/." "$out_dir/licenses/"
 cp "$REPO_ROOT/LICENSE" "$out_dir/licenses/PROJECT-LICENSE"
@@ -151,7 +170,8 @@ chmod +x \
   "$out_dir/auto_download_ytb_playlist" \
   "$out_dir/yt-dlp" \
   "$out_dir/ffmpeg" \
-  "$out_dir/ffprobe"
+  "$out_dir/ffprobe" \
+  "$out_dir/deno"
 
 ffmpeg_license_status="MISSING - FFmpeg LICENSE not found beside the source binary"
 for candidate in \
@@ -177,6 +197,8 @@ echo "==> Verifying packaged binaries"
 "$out_dir/yt-dlp" --version
 "$out_dir/ffmpeg" -version | head -n 5
 "$out_dir/ffprobe" -version | head -n 3
+"$out_dir/deno" --version | head -n 1
+validate_deno_version "$out_dir/deno"
 
 if command -v otool >/dev/null 2>&1; then
   echo "==> otool -L (ffmpeg)"
@@ -186,6 +208,7 @@ fi
 yt_version="$("$out_dir/yt-dlp" --version 2>&1 | head -n 1 | tr -d '\r')"
 ff_version="$("$out_dir/ffmpeg" -version 2>&1 | head -n 1 | tr -d '\r')"
 fp_version="$("$out_dir/ffprobe" -version 2>&1 | head -n 1 | tr -d '\r')"
+deno_version="$("$out_dir/deno" --version 2>&1 | head -n 1 | tr -d '\r')"
 ff_config="$("$out_dir/ffmpeg" -version 2>&1 | grep -m1 'configuration:' || true)"
 [[ -n "$ff_config" ]] || ff_config="(configuration line unavailable)"
 retrieved="$(date -u +%Y-%m-%d)"
@@ -220,6 +243,13 @@ ffprobe
   source   : ${ffprobe}
   path     : ffprobe
   SHA-256  : $(sha256_file "$out_dir/ffprobe")
+
+Deno
+  version  : ${deno_version}
+  source   : ${deno}
+  path     : deno
+  SHA-256  : $(sha256_file "$out_dir/deno")
+  license  : licenses/DENO-LICENSE (MIT)
 
 macOS notes
   Package is not signed or notarized. Gatekeeper may require a manual allow.
